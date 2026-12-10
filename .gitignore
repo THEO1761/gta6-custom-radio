@@ -1,0 +1,17 @@
+/target
+*.orig.dll
+*.log
+*.rpf
+game_scarlett_master.exe
+.superpowers/
+custom_radio/
+stations/
+user_audio/
+*.mp3
+*.flac
+*.ogg
+*.wav
+*.m4a
+*.aac
+*.opus
+*.wma

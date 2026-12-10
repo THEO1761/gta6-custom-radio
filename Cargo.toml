@@ -1,0 +1,20 @@
+[workspace]
+members = [
+    "crates/proxy-libhttpclient",
+    "crates/radio-core",
+    "crates/input-mapper",
+    "crates/game-hooks",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
