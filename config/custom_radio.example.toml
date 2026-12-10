@@ -1,0 +1,51 @@
+# GTA VI Custom Radio configuration (UTF-8, BOM-safe, live hot-reloaded every ~1s)
+# Place this file next to game_scarlett_master.exe as `custom_radio.toml`.
+
+enabled = true
+log_level = "info"          # error | warn | info | debug
+master_volume = 1.0         # Clamped to 0.0..=2.0
+default_mode = "shuffle"    # shuffle | sequential | repeat_one
+
+# Add as many [[stations]] blocks as you want.
+# Active native slots show up to K stations at a time; use Next/Prev Bank to swap banks live.
+[[stations]]
+id = "night_drive"
+name = "Night Drive FM"
+folder = "CustomRadio/NightDrive"   # Relative to game root or absolute path
+icon = ""                           # Optional .png/.jpg/.bmp/.webp; auto-detects folder/icon.*
+mode = "shuffle"                    # shuffle | sequential | repeat_one
+volume = 1.0                        # Clamped to 0.0..=2.0
+enabled = true
+
+[[stations]]
+id = "city_pop"
+name = "Vice City Pop"
+folder = "CustomRadio/CityPop"
+icon = ""
+mode = "sequential"
+volume = 1.0
+enabled = true
+
+[controls]
+# Gamepad chord bindings (Xbox / DualSense via XInput / GameInput)
+next_track_pad = "LB+DpadRight"
+prev_track_pad = "LB+DpadLeft"
+pause_pad = "LB+DpadDown"
+cycle_mode_pad = "LB+DpadUp"
+next_bank_pad = "LB+RB+DpadRight"
+prev_bank_pad = "LB+RB+DpadLeft"
+hot_reload_pad = "LB+View"
+toggle_master_pad = ""
+
+# Keyboard bindings (string or array of strings; only active while GTA VI is focused)
+next_track_key = ["Ctrl+]", "MediaNext"]
+prev_track_key = ["Ctrl+[", "MediaPrev"]
+pause_key = ["Ctrl+\\", "MediaPlayPause"]
+cycle_mode_key = ["Ctrl+Shift+L"]
+next_bank_key = ["Ctrl+Alt+]"]
+prev_bank_key = ["Ctrl+Alt+["]
+hot_reload_key = ["Ctrl+Shift+R"]
+toggle_master_key = ["Ctrl+Shift+M"]
+
+# Allow MediaNext / MediaPrev / MediaPlayPause even when the game window is unfocused
+global_media_keys = false
