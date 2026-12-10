@@ -1,1 +1,365 @@
-//! Proxy DLL entry point and export forwarder for `libHttpClient.GDK.dll`.
+//! Proxy DLL entry point and 129-export forwarder for `libHttpClient.GDK.dll`.
+
+pub mod logger;
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Once;
+
+use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::System::LibraryLoader::{
+    DisableThreadLibraryCalls, GetModuleFileNameW, GetProcAddress, LoadLibraryW,
+};
+use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+
+use logger::{init_logger, log_line, LogLevel};
+
+const ORIG_DLL_NAME: &str = "libHttpClient.GDK.orig.dll";
+const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+
+include!(concat!(env!("OUT_DIR"), "/thunks.rs"));
+
+const _: () = assert!(core::mem::size_of::<[AtomicUsize; EXPORT_COUNT]>() == EXPORT_COUNT * 8);
+
+static ORIG_PROCS: [AtomicUsize; EXPORT_COUNT] = [const { AtomicUsize::new(0) }; EXPORT_COUNT];
+
+static SELF_HMODULE: AtomicUsize = AtomicUsize::new(0);
+static BOOTSTRAP_ONCE: Once = Once::new();
+
+/// Safe fallback stub returned when `libHttpClient.GDK.orig.dll` or an export is missing.
+pub unsafe extern "C" fn fallback_efail() -> i32 {
+    E_FAIL
+}
+
+/// Minimal DLL entry point; stores `HMODULE` and disables thread notifications under loader lock.
+extern "system" fn dll_main_impl(
+    hinst_dll: HMODULE,
+    fdw_reason: u32,
+    _lpv_reserved: *mut core::ffi::c_void,
+) -> i32 {
+    if fdw_reason == DLL_PROCESS_ATTACH {
+        SELF_HMODULE.store(hinst_dll as usize, Ordering::Release);
+        unsafe {
+            DisableThreadLibraryCalls(hinst_dll);
+        }
+    }
+    1
+}
+
+extern "C" fn resolve_and_bootstrap(idx: usize) -> usize {
+    BOOTSTRAP_ONCE.call_once(bootstrap);
+    let addr = ORIG_PROCS
+        .get(idx)
+        .map(|slot| slot.load(Ordering::Acquire))
+        .unwrap_or(0);
+    if addr == 0 {
+        fallback_efail as *const () as usize
+    } else {
+        addr
+    }
+}
+
+fn self_module_dir() -> Option<PathBuf> {
+    let hmod = SELF_HMODULE.load(Ordering::Acquire);
+    if hmod == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; 260];
+    loop {
+        let len = unsafe { GetModuleFileNameW(hmod as HMODULE, buf.as_mut_ptr(), buf.len() as u32) }
+            as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            let os = OsString::from_wide(&buf[..len]);
+            return PathBuf::from(os).parent().map(Path::to_path_buf);
+        }
+        if buf.len() >= 32_768 {
+            return None;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
+fn candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(3);
+    let push_unique = |dirs: &mut Vec<PathBuf>, dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(dir) = self_module_dir() {
+        push_unique(&mut dirs, dir);
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        push_unique(&mut dirs, dir);
+    }
+    if let Some(dir) = std::env::current_dir().ok() {
+        push_unique(&mut dirs, dir);
+    }
+    dirs
+}
+
+fn bootstrap() {
+    let dirs = candidate_dirs();
+    if let Some(log_root) = dirs.iter().find(|d| d.is_dir()) {
+        let _ = init_logger(log_root, LogLevel::Info);
+    }
+    log_line(
+        LogLevel::Info,
+        "proxy-libhttpclient bootstrap starting outside loader lock",
+    );
+
+    for dir in &dirs {
+        if let Ok(table) = try_load_orig_for_dir(dir) {
+            commit_table(&table);
+            return;
+        }
+    }
+
+    commit_table(&[fallback_efail as *const () as usize; EXPORT_COUNT]);
+    log_line(
+        LogLevel::Error,
+        "libHttpClient.GDK.orig.dll missing or invalid in all candidate paths; routing all 129 exports to E_FAIL",
+    );
+}
+
+fn has_valid_pe64_header(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let e_lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as u64;
+    if file.seek(SeekFrom::Start(e_lfanew)).is_err() {
+        return false;
+    }
+    let mut nt = [0u8; 26];
+    if file.read_exact(&mut nt).is_err() {
+        return false;
+    }
+    &nt[0..4] == b"PE\0\0" && u16::from_le_bytes([nt[24], nt[25]]) == 0x020B
+}
+
+fn try_load_orig_for_dir(dir: &Path) -> Result<[usize; EXPORT_COUNT], i32> {
+    let orig_path = dir.join(ORIG_DLL_NAME);
+    if !has_valid_pe64_header(&orig_path) {
+        log_line(
+            LogLevel::Warn,
+            &format!(
+                "orig DLL missing or invalid PE64 header at {}",
+                orig_path.display()
+            ),
+        );
+        return Err(E_FAIL);
+    }
+
+    let wide: Vec<u16> = orig_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if hmod.is_null() {
+        log_line(
+            LogLevel::Warn,
+            &format!("LoadLibraryW failed for {}", orig_path.display()),
+        );
+        return Err(E_FAIL);
+    }
+
+    let fallback = fallback_efail as *const () as usize;
+    let mut table = [fallback; EXPORT_COUNT];
+    let mut resolved_count = 0usize;
+    for (idx, name_cstr) in EXPORT_NAMES.iter().enumerate() {
+        if let Some(proc_fn) = unsafe { GetProcAddress(hmod, name_cstr.as_ptr()) } {
+            table[idx] = proc_fn as usize;
+            resolved_count += 1;
+        } else {
+            let name =
+                std::str::from_utf8(&name_cstr[..name_cstr.len() - 1]).unwrap_or("<non-utf8>");
+            log_line(
+                LogLevel::Warn,
+                &format!("missing export in orig DLL: {name}; routing to E_FAIL"),
+            );
+        }
+    }
+
+    log_line(
+        LogLevel::Info,
+        &format!(
+            "loaded {} ({resolved_count}/{EXPORT_COUNT} exports resolved)",
+            orig_path.display()
+        ),
+    );
+    Ok(table)
+}
+
+fn commit_table(table: &[usize; EXPORT_COUNT]) {
+    for (idx, &addr) in table.iter().enumerate() {
+        ORIG_PROCS[idx].store(addr, Ordering::Release);
+    }
+}
+
+/// Attempts to load `libHttpClient.GDK.orig.dll` from `dir` and populate the 129-export jump table.
+///
+/// On missing or invalid backup DLL, routes all 129 slots to `fallback_efail` and returns `Err(E_FAIL)`.
+pub fn resolve_orig_for_dir(dir: &Path) -> Result<(), i32> {
+    match try_load_orig_for_dir(dir) {
+        Ok(table) => {
+            commit_table(&table);
+            Ok(())
+        }
+        Err(err) => {
+            commit_table(&[fallback_efail as *const () as usize; EXPORT_COUNT]);
+            Err(err)
+        }
+    }
+}
+
+/// Returns the currently installed target address for export slot `index` (`0..129`).
+pub fn resolved_proc_addr(index: usize) -> usize {
+    ORIG_PROCS
+        .get(index)
+        .map(|slot| slot.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// Invokes export thunk `index` (`0..129`) with zero arguments for offline stub verification.
+pub fn invoke_export_stub_for_test(index: usize) -> i32 {
+    let thunk = THUNK_FNS
+        .get(index)
+        .copied()
+        .expect("export index out of bounds");
+    unsafe { thunk() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_file(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("{name}_{}_{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn test_pe64_header_validation_rejects_missing_and_corrupt_files() {
+        let missing = unique_temp_file("proxy_missing.dll");
+        assert!(!has_valid_pe64_header(&missing));
+
+        let empty = unique_temp_file("proxy_empty.dll");
+        File::create(&empty).unwrap();
+        assert!(!has_valid_pe64_header(&empty));
+        let _ = std::fs::remove_file(&empty);
+
+        let pe32 = unique_temp_file("proxy_pe32.dll");
+        let mut buf = vec![0u8; 256];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x80 + 24..0x80 + 26].copy_from_slice(&0x010Bu16.to_le_bytes());
+        File::create(&pe32).unwrap().write_all(&buf).unwrap();
+        assert!(!has_valid_pe64_header(&pe32));
+        let _ = std::fs::remove_file(&pe32);
+    }
+
+    #[test]
+    fn test_candidate_dirs_deduplicated_and_non_empty() {
+        let dirs = candidate_dirs();
+        assert!(!dirs.is_empty());
+        for (i, d) in dirs.iter().enumerate() {
+            assert!(!dirs[i + 1..].contains(d), "duplicate candidate dir: {d:?}");
+        }
+    }
+
+    #[test]
+    fn test_fast_path_thunk_preserves_x64_register_and_stack_args() {
+        extern "C" fn target_probe(
+            a: u64,
+            b: u64,
+            c: u64,
+            d: u64,
+            e: u64,
+            f: u64,
+            x0: f64,
+            x1: f64,
+            x2: f64,
+            x3: f64,
+        ) -> i32 {
+            assert_eq!(a, 0x1111_2222_3333_4444);
+            assert_eq!(b, 0x5555_6666_7777_8888);
+            assert_eq!(c, 0x9999_AAAA_BBBB_CCCC);
+            assert_eq!(d, 0xDDDD_EEEE_FFFF_0001);
+            assert_eq!(e, 0x1234_5678_9ABC_DEF0);
+            assert_eq!(f, 0x0FED_CBA9_8765_4321);
+            // Note: on Win64 ABI, args 7..10 (x0..x3) are passed on the stack after `e` & `f`,
+            // while args 1..4 use rcx..r9 or xmm0..xmm3 depending on position.
+            assert!((x0 - 1.25).abs() < 1e-12);
+            assert!((x1 + 2.5).abs() < 1e-12);
+            assert!((x2 - 3.75).abs() < 1e-12);
+            assert!((x3 - 42.125).abs() < 1e-12);
+            0x0042_1337
+        }
+
+        extern "C" fn float_first_probe(x0: f64, x1: f64, x2: f64, x3: f64, s5: u64) -> i32 {
+            assert!((x0 - 1.5).abs() < 1e-12);
+            assert!((x1 + 2.25).abs() < 1e-12);
+            assert!((x2 - 3.125).abs() < 1e-12);
+            assert!((x3 - 4.0625).abs() < 1e-12);
+            assert_eq!(s5, 0xCAFE_BABE_DEAD_BEEF);
+            0x0000_7777
+        }
+
+        ORIG_PROCS[126].store(target_probe as *const () as usize, Ordering::Release);
+        let thunk_int: unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            f64,
+            f64,
+            f64,
+            f64,
+        ) -> i32 = unsafe { core::mem::transmute(THUNK_FNS[126]) };
+        let res1 = unsafe {
+            thunk_int(
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_AAAA_BBBB_CCCC,
+                0xDDDD_EEEE_FFFF_0001,
+                0x1234_5678_9ABC_DEF0,
+                0x0FED_CBA9_8765_4321,
+                1.25,
+                -2.5,
+                3.75,
+                42.125,
+            )
+        };
+        assert_eq!(res1, 0x0042_1337);
+
+        ORIG_PROCS[127].store(float_first_probe as *const () as usize, Ordering::Release);
+        let thunk_flt: unsafe extern "C" fn(f64, f64, f64, f64, u64) -> i32 =
+            unsafe { core::mem::transmute(THUNK_FNS[127]) };
+        let res2 = unsafe { thunk_flt(1.5, -2.25, 3.125, 4.0625, 0xCAFE_BABE_DEAD_BEEF) };
+        assert_eq!(res2, 0x0000_7777);
+    }
+}
