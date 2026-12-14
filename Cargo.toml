@@ -4,6 +4,7 @@ members = [
     "crates/radio-core",
     "crates/input-mapper",
     "crates/game-hooks",
+    "crates/radio-manager",
 ]
 resolver = "2"
 
