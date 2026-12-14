@@ -1,8 +1,12 @@
-//! Read-only runtime radio station table & submix registry diagnostic probe.
+//! Runtime radio station table activation, hardware slot polling, and submix registry probe.
+
+use core::mem::size_of;
+use core::sync::atomic::{AtomicI8, Ordering};
 
 use crate::sigscan::{
-    query_protect, read_bytes_eq, read_copy, readable_spans, resolve_rip_rel32, scan_bytes,
-    MappedGameModule, PeSection, Signature,
+    find_unique_in_spans, is_readable_range, is_writable_range, query_protect, read_bytes_eq,
+    read_copy, readable_spans, resolve_rip_rel32, text_readable_spans, write_copy,
+    MappedGameModule, MatchedSignature, PeSection, Signature,
 };
 
 const RADIO_STATIONS_FMT: &[u8] = b"RADIO_STATIONS_%02u\0";
@@ -12,12 +16,20 @@ const MAX_STATIONS_CLAMP: i32 = 128;
 const MGR_ARRAY_OFFSET: usize = 0x40;
 const MGR_NUM_STATIONS_OFFSET: usize = 0x840;
 const MGR_NUM_VISIBLE_OFFSET: usize = 0x964;
+const MGR_HW_SLOTS_OFFSET: usize = 0x980;
+const MGR_HW_SLOT_STRIDE: usize = 0x10;
 const MGR_HEADER_SCAN_BYTES: usize = 0x1000;
 
 const STATION_SETTINGS_OFFSET: usize = 0x360;
 const SETTINGS_FLAGS_OFFSET: usize = 0x01;
 const SETTINGS_HASH_OFFSET: usize = 0x08;
 const SETTINGS_WHEEL_ORDER_OFFSET: usize = 0x0C;
+const SETTINGS_TRACKLIST_COUNT_OFFSET: usize = 0x3C;
+
+const HIDDEN_FLAG_BIT: u32 = 0x04;
+const ONDEMAND_FLAG_BIT: u32 = 0x10;
+const SLOT0_KNOWN_HASH: u32 = 0x914C_61B6;
+const SLOT1_WHEEL_ORDER: u32 = 24_000;
 
 const SUBMIX_SLOT_COUNT: usize = 8;
 const SUBMIX_DJ_SC_OFFSET: usize = 0xBEC8;
@@ -123,49 +135,75 @@ pub struct SubmixSnapshot {
     pub slots: [SubmixSlot; SUBMIX_SLOT_COUNT],
 }
 
-/// Read-only probe and slot tracking controller for the native radio station table.
-#[derive(Debug, Clone, Default)]
+/// Volatile RAM state captured when unlocking one hidden/ondemand native radio slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivatedSlot {
+    pub custom_slot_idx: usize,
+    pub station_index: usize,
+    pub station_ptr: usize,
+    pub settings_ptr: usize,
+    pub name_hash: u32,
+    pub orig_flags: u32,
+    pub orig_wheel_order: u32,
+}
+
+/// Set of volatile RAM custom station slot activations with rollback support.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivatedSlots {
+    pub mgr_ptr: usize,
+    pub orig_num_visible: i32,
+    pub slots: Vec<ActivatedSlot>,
+}
+
+impl ActivatedSlots {
+    /// Restores modified station flags, wheel orders, and `num_visible` in volatile RAM.
+    pub fn restore(&self) {
+        if self.slots.is_empty() || self.mgr_ptr == 0 {
+            return;
+        }
+        for slot in &self.slots {
+            if let Some(flags_addr) = slot.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET) {
+                let _ = write_copy(flags_addr, slot.orig_flags);
+            }
+            if let Some(order_addr) = slot.settings_ptr.checked_add(SETTINGS_WHEEL_ORDER_OFFSET) {
+                let _ = write_copy(order_addr, slot.orig_wheel_order);
+            }
+        }
+        if let Some(vis_addr) = self.mgr_ptr.checked_add(MGR_NUM_VISIBLE_OFFSET) {
+            let _ = write_copy(vis_addr, self.orig_num_visible);
+        }
+    }
+}
+
+/// Runtime probe, volatile slot activator, and hardware slot tracker for the native radio station table.
+#[derive(Debug)]
 pub struct StationTableHook {
     globals: Option<ResolvedGlobals>,
     custom_hashes: Vec<u32>,
-    active_slot: Option<usize>,
+    active_custom_slot: AtomicI8,
+    activated: Option<ActivatedSlots>,
 }
 
-struct MatchedSignature<'a> {
-    rva: u32,
-    bytes: &'a [u8],
-}
-
-fn find_unique_in_spans<'a>(
-    spans: &[(usize, usize)],
-    game_base: usize,
-    sig: &Signature,
-    label: &str,
-) -> Result<MatchedSignature<'a>, String> {
-    let mut found: Option<MatchedSignature<'a>> = None;
-
-    for &(span_start, span_len) in spans {
-        // SAFETY: `spans` come from `readable_spans`, guaranteed committed and readable.
-        let slice = unsafe { core::slice::from_raw_parts(span_start as *const u8, span_len) };
-        let Some(first_off) = scan_bytes(slice, sig) else {
-            continue;
-        };
-        if scan_bytes(&slice[first_off + 1..], sig).is_some() {
-            return Err(format!("{label} matched multiple times in .text"));
+impl Default for StationTableHook {
+    fn default() -> Self {
+        Self {
+            globals: None,
+            custom_hashes: Vec::new(),
+            active_custom_slot: AtomicI8::new(-1),
+            activated: None,
         }
-        if found.is_some() {
-            return Err(format!("{label} matched multiple times across .text spans"));
-        }
-        let match_addr = span_start + first_off;
-        let rva = u32::try_from(match_addr - game_base)
-            .map_err(|_| format!("{label} match RVA overflow"))?;
-        found = Some(MatchedSignature {
-            rva,
-            bytes: &slice[first_off..],
-        });
     }
+}
 
-    found.ok_or_else(|| format!("{label} not found in .text"))
+impl Clone for StationTableHook {
+    fn clone(&self) -> Self {
+        Self {
+            globals: self.globals.clone(),
+            custom_hashes: self.custom_hashes.clone(),
+            active_custom_slot: AtomicI8::new(self.active_custom_slot.load(Ordering::Acquire)),
+            activated: self.activated.clone(),
+        }
+    }
 }
 
 fn resolve_checked_rva(
@@ -230,12 +268,13 @@ fn format_hex64(settings_ptr: usize) -> String {
 }
 
 impl StationTableHook {
-    /// Constructs a read-only `StationTableHook` wrapper with optional resolved globals.
+    /// Constructs a `StationTableHook` wrapper with optional resolved globals.
     pub fn new(globals: Option<ResolvedGlobals>) -> Self {
         Self {
             globals,
             custom_hashes: Vec::new(),
-            active_slot: None,
+            active_custom_slot: AtomicI8::new(-1),
+            activated: None,
         }
     }
 
@@ -247,34 +286,13 @@ impl StationTableHook {
     /// Validates PE sections, scans `.text` uniquely for all 3 radio signatures, verifies `.rdata`
     /// strings, and returns [`HookStatus::Active`] or safe [`HookStatus::Passthrough`].
     pub fn probe_module(module: &MappedGameModule) -> HookStatus {
-        if module.base == 0 || module.image_size < 0x1000 {
-            return HookStatus::Passthrough("invalid module base or image size".to_owned());
-        }
-        let Some(text) = module.section(".text") else {
-            return HookStatus::Passthrough("missing .text section".to_owned());
+        let spans = match text_readable_spans(module) {
+            Ok(spans) => spans,
+            Err(reason) => return HookStatus::Passthrough(reason),
         };
         let Some(rdata) = module.section(".rdata") else {
             return HookStatus::Passthrough("missing .rdata section".to_owned());
         };
-
-        let Some(text_end_rva) =
-            (text.virtual_address as usize).checked_add(text.virtual_size as usize)
-        else {
-            return HookStatus::Passthrough(".text section size overflow".to_owned());
-        };
-        if text.virtual_size == 0 || text_end_rva > module.image_size {
-            return HookStatus::Passthrough(".text section exceeds module image_size".to_owned());
-        }
-        let Some(text_start) = module.base.checked_add(text.virtual_address as usize) else {
-            return HookStatus::Passthrough(".text base address overflow".to_owned());
-        };
-
-        let spans = readable_spans(text_start, text.virtual_size as usize);
-        if spans.is_empty() {
-            return HookStatus::Passthrough(
-                ".text section has no readable committed memory".to_owned(),
-            );
-        }
 
         let probe_inner = || -> Result<ResolvedGlobals, String> {
             let m1 = find_unique_in_spans(
@@ -513,13 +531,185 @@ impl StationTableHook {
         out
     }
 
-    /// Returns the active custom bank slot index (`None` in read-only Milestone 3a mode).
+    /// Unlocks `1..=2` hidden/ondemand station slots in volatile RAM while preserving all stock
+    /// public stations (`idx = 0..=21`) and preventing double-activation.
+    pub fn activate_custom_slots(
+        &mut self,
+        resolved: &ResolvedGlobals,
+        desired_slots: usize,
+    ) -> Option<ActivatedSlots> {
+        let target_slots = desired_slots.clamp(1, 2);
+        let mut snap = Self::snapshot_stations(resolved)?;
+
+        if let Some(existing) = self.activated.take() {
+            if existing.mgr_ptr == snap.mgr_ptr && existing.slots.len() == target_slots {
+                self.custom_hashes = existing.slots.iter().map(|s| s.name_hash).collect();
+                self.activated = Some(existing.clone());
+                return Some(existing);
+            }
+            existing.restore();
+            snap = Self::snapshot_stations(resolved)?;
+        }
+
+        let num_visible_addr = snap.mgr_ptr.checked_add(MGR_NUM_VISIBLE_OFFSET)?;
+        if !is_writable_range(num_visible_addr, size_of::<i32>()) {
+            return None;
+        }
+
+        let st0 = snap
+            .stations
+            .iter()
+            .find(|s| s.name_hash == SLOT0_KNOWN_HASH)
+            .or_else(|| {
+                snap.stations
+                    .iter()
+                    .find(|s| (s.idx >= 22 || snap.num_stations < 23) && s.hidden && !s.ondemand)
+            })?;
+
+        let st0_flags_addr = st0.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET)?;
+        if !is_writable_range(st0_flags_addr, size_of::<u32>()) {
+            return None;
+        }
+
+        let mut slots = Vec::with_capacity(target_slots);
+        let mut added_visible = 0i32;
+
+        if (st0.flags & HIDDEN_FLAG_BIT) != 0 {
+            if !write_copy(st0_flags_addr, st0.flags & !HIDDEN_FLAG_BIT) {
+                return None;
+            }
+            added_visible += 1;
+        }
+        slots.push(ActivatedSlot {
+            custom_slot_idx: 0,
+            station_index: st0.idx,
+            station_ptr: st0.station_ptr,
+            settings_ptr: st0.settings_ptr,
+            name_hash: st0.name_hash,
+            orig_flags: st0.flags,
+            orig_wheel_order: st0.wheel_order,
+        });
+
+        if target_slots >= 2 {
+            let st1_opt = snap.stations.iter().find(|s| {
+                if s.idx == st0.idx || (snap.num_stations >= 24 && s.idx < 23) || !s.ondemand {
+                    return false;
+                }
+                let Some(tracklist_addr) =
+                    s.settings_ptr.checked_add(SETTINGS_TRACKLIST_COUNT_OFFSET)
+                else {
+                    return false;
+                };
+                let Some(flags_addr) = s.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET) else {
+                    return false;
+                };
+                let Some(order_addr) = s.settings_ptr.checked_add(SETTINGS_WHEEL_ORDER_OFFSET)
+                else {
+                    return false;
+                };
+                read_copy::<u32>(tracklist_addr).is_some_and(|count| count >= 1)
+                    && is_writable_range(flags_addr, size_of::<u32>())
+                    && is_writable_range(order_addr, size_of::<u32>())
+            });
+
+            if let Some(st1) = st1_opt {
+                let st1_flags_addr = st1.settings_ptr + SETTINGS_FLAGS_OFFSET;
+                let st1_order_addr = st1.settings_ptr + SETTINGS_WHEEL_ORDER_OFFSET;
+                if write_copy(st1_flags_addr, st1.flags & !ONDEMAND_FLAG_BIT)
+                    && write_copy(st1_order_addr, SLOT1_WHEEL_ORDER)
+                {
+                    added_visible += 1;
+                    slots.push(ActivatedSlot {
+                        custom_slot_idx: 1,
+                        station_index: st1.idx,
+                        station_ptr: st1.station_ptr,
+                        settings_ptr: st1.settings_ptr,
+                        name_hash: st1.name_hash,
+                        orig_flags: st1.flags,
+                        orig_wheel_order: st1.wheel_order,
+                    });
+                }
+            }
+        }
+
+        if added_visible > 0 && !write_copy(num_visible_addr, snap.num_visible + added_visible) {
+            return None;
+        }
+
+        let activated = ActivatedSlots {
+            mgr_ptr: snap.mgr_ptr,
+            orig_num_visible: snap.num_visible,
+            slots,
+        };
+        self.globals = Some(resolved.clone());
+        self.custom_hashes = activated.slots.iter().map(|s| s.name_hash).collect();
+        self.activated = Some(activated.clone());
+        Some(activated)
+    }
+
+    /// Safely reads the 8 hardware radio slots (`mgr + 0x980`) and maps each to `Some(custom_slot_idx)` or `None`.
+    pub fn poll_active_hardware_slots(
+        &self,
+        mgr_ptr: usize,
+        activated: &ActivatedSlots,
+    ) -> [Option<usize>; SUBMIX_SLOT_COUNT] {
+        let mut mapping = [None; SUBMIX_SLOT_COUNT];
+        let Some(base) = mgr_ptr
+            .ne(&0)
+            .then(|| mgr_ptr.checked_add(MGR_HW_SLOTS_OFFSET))
+            .flatten()
+        else {
+            self.active_custom_slot.store(-1, Ordering::Release);
+            return mapping;
+        };
+
+        if !is_readable_range(base, SUBMIX_SLOT_COUNT * MGR_HW_SLOT_STRIDE) {
+            self.active_custom_slot.store(-1, Ordering::Release);
+            return mapping;
+        }
+
+        let mut first_active: Option<usize> = None;
+        for (hw_slot, out) in mapping.iter_mut().enumerate() {
+            let entry_addr = base + hw_slot * MGR_HW_SLOT_STRIDE;
+            // SAFETY: `is_readable_range` verified all `8 * 0x10` bytes are committed readable memory.
+            let station_ptr = unsafe { core::ptr::read_unaligned(entry_addr as *const usize) };
+            if station_ptr != 0 {
+                if let Some(slot) = activated
+                    .slots
+                    .iter()
+                    .find(|s| s.station_ptr == station_ptr)
+                {
+                    *out = Some(slot.custom_slot_idx);
+                    if first_active.is_none() {
+                        first_active = Some(slot.custom_slot_idx);
+                    }
+                }
+            }
+        }
+
+        let encoded = first_active
+            .and_then(|idx| i8::try_from(idx).ok())
+            .unwrap_or(-1);
+        self.active_custom_slot.store(encoded, Ordering::Release);
+        mapping
+    }
+
+    /// Returns the currently active custom bank slot index (`None` when tuned to a stock station).
     pub fn active_custom_slot(&self) -> Option<usize> {
-        self.active_slot
+        let raw = self.active_custom_slot.load(Ordering::Acquire);
+        (raw >= 0).then_some(raw as usize)
     }
 
     /// Maps a native station hash to a custom slot index (`None` when no custom slots are bound).
     pub fn is_custom_station_hash(&self, hash: u32) -> Option<usize> {
-        self.custom_hashes.iter().position(|&h| h == hash)
+        self.activated
+            .as_ref()
+            .and_then(|a| {
+                a.slots
+                    .iter()
+                    .find(|s| s.name_hash == hash)
+                    .map(|s| s.custom_slot_idx)
+            })
+            .or_else(|| self.custom_hashes.iter().position(|&h| h == hash))
     }
 }

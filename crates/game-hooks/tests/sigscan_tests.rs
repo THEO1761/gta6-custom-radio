@@ -442,3 +442,163 @@ fn test_local_game_binary_signatures_match_uniquely() {
     let str3_off = (str3_rva - rdata.virtual_address as u64) as usize;
     assert_eq!(&rdata_bytes[str3_off..str3_off + 11], b"Radio_M_%d\0");
 }
+
+#[test]
+fn test_activate_custom_slots_double_activation_poll_and_restore() {
+    use game_hooks::stations::ResolvedGlobals;
+
+    let mut image = vec![0u8; 0x2000];
+    let mgr_ptr_rva = 0x100usize;
+
+    // Build 26 stations: 0..22 stock visible, 22 hidden slot #0 (0x914c61b6),
+    // 23 ondemand with 0 tracklists (must be skipped!), 24 ondemand with 2 tracklists (slot #1),
+    // 25 ondemand with 1 tracklist.
+    let mut mgr_buf = vec![0u8; 0x1000];
+    let mut station_bufs = vec![vec![0u8; 0x400]; 26];
+    let mut settings_bufs = vec![vec![0u8; 64]; 26];
+
+    for i in 0..26usize {
+        let (flags, hash, wheel_order, tracklists) = match i {
+            0..=21 => (
+                0xAAAA_A002u32,
+                0x1000_0000 + i as u32,
+                (i as u32 + 1) * 100,
+                1u32,
+            ),
+            22 => (0xAAAA_A006u32, 0x914C_61B6u32, 17_000u32, 0u32),
+            23 => (0xAAAA_A012u32, 0x8888_0000u32, 20_000u32, 0u32), // 0 tracklists -> skip
+            24 => (0xAAAA_A012u32, 0x8F99_89F8u32, 22_000u32, 2u32), // valid ondemand slot #1
+            _ => (0xAAAA_A012u32, 0x9999_0000u32, 23_000u32, 1u32),
+        };
+        settings_bufs[i][0x01..0x05].copy_from_slice(&flags.to_le_bytes());
+        settings_bufs[i][0x08..0x0C].copy_from_slice(&hash.to_le_bytes());
+        settings_bufs[i][0x0C..0x10].copy_from_slice(&wheel_order.to_le_bytes());
+        settings_bufs[i][0x3C..0x40].copy_from_slice(&tracklists.to_le_bytes());
+
+        let set_ptr = settings_bufs[i].as_ptr() as usize;
+        station_bufs[i][0x360..0x368].copy_from_slice(&set_ptr.to_le_bytes());
+        let st_ptr = station_bufs[i].as_ptr() as usize;
+        mgr_buf[0x40 + i * 8..0x48 + i * 8].copy_from_slice(&st_ptr.to_le_bytes());
+    }
+
+    mgr_buf[0x840..0x844].copy_from_slice(&26i32.to_le_bytes());
+    mgr_buf[0x964..0x968].copy_from_slice(&22i32.to_le_bytes());
+
+    let mgr_ptr = mgr_buf.as_ptr() as usize;
+    image[mgr_ptr_rva..mgr_ptr_rva + 8].copy_from_slice(&mgr_ptr.to_le_bytes());
+
+    let resolved = ResolvedGlobals {
+        game_base: image.as_ptr() as usize,
+        image_size: image.len(),
+        radio_init_class_rva: 0,
+        radio_mgr_init_rva: 0,
+        radio_submix_init_rva: 0,
+        radio_stations_fmt_rva: 0,
+        radio_mgr_ptr_rva: mgr_ptr_rva as u32,
+        submix_reg_rva: 0,
+        mixer_device_ptr_rva: 0,
+        radio_m_fmt_rva: 0,
+    };
+
+    let mut hook = StationTableHook::new(Some(resolved.clone()));
+    let activated = hook
+        .activate_custom_slots(&resolved, 2)
+        .expect("expected 2 slots activated");
+    assert_eq!(activated.orig_num_visible, 22);
+    assert_eq!(activated.slots.len(), 2);
+
+    assert_eq!(activated.slots[0].custom_slot_idx, 0);
+    assert_eq!(activated.slots[0].station_index, 22);
+    assert_eq!(activated.slots[0].name_hash, 0x914C_61B6);
+    assert_eq!(activated.slots[0].orig_flags, 0xAAAA_A006);
+    assert_eq!(activated.slots[0].orig_wheel_order, 17_000);
+
+    assert_eq!(activated.slots[1].custom_slot_idx, 1);
+    assert_eq!(activated.slots[1].station_index, 24);
+    assert_eq!(activated.slots[1].name_hash, 0x8F99_89F8);
+    assert_eq!(activated.slots[1].orig_flags, 0xAAAA_A012);
+    assert_eq!(activated.slots[1].orig_wheel_order, 22_000);
+
+    // Check RAM modifications
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[22][0x01..0x05].try_into().unwrap()),
+        0xAAAA_A002
+    );
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[24][0x01..0x05].try_into().unwrap()),
+        0xAAAA_A002
+    );
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[24][0x0C..0x10].try_into().unwrap()),
+        24_000
+    );
+    assert_eq!(
+        i32::from_le_bytes(mgr_buf[0x964..0x968].try_into().unwrap()),
+        24
+    );
+    // Stock stations 0..=21 untouched!
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[0][0x01..0x05].try_into().unwrap()),
+        0xAAAA_A002
+    );
+
+    assert_eq!(hook.is_custom_station_hash(0x914C_61B6), Some(0));
+    assert_eq!(hook.is_custom_station_hash(0x8F99_89F8), Some(1));
+    assert_eq!(hook.is_custom_station_hash(0x1000_0000), None);
+
+    // Double-activation must not over-increment num_visible!
+    let again = hook
+        .activate_custom_slots(&resolved, 2)
+        .expect("double activation should succeed idempotently");
+    assert_eq!(again.slots.len(), 2);
+    assert_eq!(
+        i32::from_le_bytes(mgr_buf[0x964..0x968].try_into().unwrap()),
+        24
+    );
+
+    // Poll hardware slots at mgr + 0x980 + hw_slot * 0x10
+    let st22_ptr = station_bufs[22].as_ptr() as usize;
+    let st24_ptr = station_bufs[24].as_ptr() as usize;
+    let st0_ptr = station_bufs[0].as_ptr() as usize;
+    mgr_buf[0x980 + 3 * 0x10..0x980 + 3 * 0x10 + 8].copy_from_slice(&st0_ptr.to_le_bytes());
+    mgr_buf[0x980 + 5 * 0x10..0x980 + 5 * 0x10 + 8].copy_from_slice(&st24_ptr.to_le_bytes());
+    mgr_buf[0x980 + 6 * 0x10..0x980 + 6 * 0x10 + 8].copy_from_slice(&st22_ptr.to_le_bytes());
+
+    let mapping = hook.poll_active_hardware_slots(mgr_ptr, &activated);
+    assert_eq!(
+        mapping,
+        [None, None, None, None, None, Some(1), Some(0), None]
+    );
+    assert_eq!(hook.active_custom_slot(), Some(1));
+
+    // Clear hw slots -> active_custom_slot returns None
+    mgr_buf[0x980..0x980 + 8 * 0x10].fill(0);
+    let empty_map = hook.poll_active_hardware_slots(mgr_ptr, &activated);
+    assert_eq!(empty_map, [None; 8]);
+    assert_eq!(hook.active_custom_slot(), None);
+
+    // Unreadable mgr pointer returns [None; 8] safely
+    assert_eq!(
+        hook.poll_active_hardware_slots(0x1000, &activated),
+        [None; 8]
+    );
+
+    // Restore volatile edits
+    activated.restore();
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[22][0x01..0x05].try_into().unwrap()),
+        0xAAAA_A006
+    );
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[24][0x01..0x05].try_into().unwrap()),
+        0xAAAA_A012
+    );
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[24][0x0C..0x10].try_into().unwrap()),
+        22_000
+    );
+    assert_eq!(
+        i32::from_le_bytes(mgr_buf[0x964..0x968].try_into().unwrap()),
+        22
+    );
+}

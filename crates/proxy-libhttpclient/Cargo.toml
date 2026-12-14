@@ -10,6 +10,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 game-hooks = { path = "../game-hooks" }
+input-mapper = { path = "../input-mapper" }
+radio-core = { path = "../radio-core" }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -48,6 +48,14 @@ pub fn init_logger(root: &Path, level: LogLevel) -> io::Result<()> {
     Ok(())
 }
 
+/// Updates the active verbosity threshold if the logger has been initialized.
+pub fn set_log_level(level: LogLevel) {
+    let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = guard.as_mut() {
+        state.level = level;
+    }
+}
+
 /// Appends a timestamped log line if the logger is initialized and `level` passes the configured threshold.
 pub fn log_line(level: LogLevel, msg: &str) {
     let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());

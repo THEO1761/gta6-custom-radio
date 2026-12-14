@@ -1,6 +1,7 @@
 //! Proxy DLL entry point and 129-export forwarder for `libHttpClient.GDK.dll`.
 
 pub mod logger;
+pub mod runtime;
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -9,10 +10,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
-use std::time::Duration;
 
-use game_hooks::sigscan::find_game_module;
-use game_hooks::stations::{HookStatus, StationInfo, StationTableHook};
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetProcAddress, LoadLibraryW,
@@ -125,9 +123,6 @@ fn bootstrap_native_mod() {
         .and_then(Path::parent)
         .map(Path::to_path_buf);
     let appdata_dir = std::env::var_os("APPDATA").map(PathBuf::from);
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
 
     let fallback_log_root = appdata_dir.as_ref().map(|dir| dir.join("GTA6CustomRadio"));
     let logger_ready = dll_dir
@@ -138,15 +133,7 @@ fn bootstrap_native_mod() {
             .is_some_and(|dir| init_logger(dir, LogLevel::Info).is_ok());
 
     if logger_ready {
-        let effective_dll_dir = dll_dir
-            .as_deref()
-            .or(exe_dir.as_deref())
-            .unwrap_or_else(|| Path::new("."));
-        let cfg_path = resolve_config_path(
-            effective_dll_dir,
-            appdata_dir.as_deref(),
-            exe_dir.as_deref(),
-        );
+        let cfg_path = resolve_runtime_config_path();
         log_line(
             LogLevel::Info,
             &format!(
@@ -158,8 +145,29 @@ fn bootstrap_native_mod() {
                 cfg_path.display()
             ),
         );
-        spawn_game_probe_once();
+        spawn_game_probe_once(cfg_path);
     }
+}
+
+fn resolve_runtime_config_path() -> PathBuf {
+    let self_path = self_module_path();
+    let dll_dir = self_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let appdata_dir = std::env::var_os("APPDATA").map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let effective_dll_dir = dll_dir
+        .as_deref()
+        .or(exe_dir.as_deref())
+        .unwrap_or_else(|| Path::new("."));
+    resolve_config_path(
+        effective_dll_dir,
+        appdata_dir.as_deref(),
+        exe_dir.as_deref(),
+    )
 }
 
 extern "C" fn resolve_and_bootstrap(idx: usize) -> usize {
@@ -252,25 +260,31 @@ fn bootstrap() {
     }
 
     if logger_ready {
-        spawn_game_probe_once();
+        let cfg_path = resolve_runtime_config_path();
+        log_line(
+            LogLevel::Info,
+            &format!("proxy runtime using config path {}", cfg_path.display()),
+        );
+        spawn_game_probe_once(cfg_path);
     }
 }
 
-fn spawn_game_probe_once() {
+fn spawn_game_probe_once(config_path: PathBuf) {
     PROBE_ONCE.call_once(|| {
         if let Err(err) = std::thread::Builder::new()
-            .name("gta6-radio-probe".to_owned())
-            .spawn(run_game_probe_worker)
+            .name("gta6-radio-runtime".to_owned())
+            .spawn(move || runtime::run_mod_runtime(config_path))
         {
             log_line(
                 LogLevel::Warn,
-                &format!("failed to spawn read-only game probe worker: {err}"),
+                &format!("failed to spawn custom radio runtime worker: {err}"),
             );
         }
     });
 }
 
-fn format_station_info_line(st: &StationInfo) -> String {
+#[cfg(test)]
+fn format_station_info_line(st: &game_hooks::stations::StationInfo) -> String {
     format!(
         "station idx={} ptr=0x{:016x} settings=0x{:016x} hash=0x{:08x} flags=0x{:08x} wheel_order={} hidden={} ondemand={} protect=0x{:x} hex64={}",
         st.idx,
@@ -286,6 +300,7 @@ fn format_station_info_line(st: &StationInfo) -> String {
     )
 }
 
+#[cfg(test)]
 fn diff_u32_snapshots(prev: &[(usize, u32)], curr: &[(usize, u32)]) -> Vec<(usize, u32, u32)> {
     let mut diffs = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
@@ -307,6 +322,7 @@ fn diff_u32_snapshots(prev: &[(usize, u32)], curr: &[(usize, u32)]) -> Vec<(usiz
     diffs
 }
 
+#[cfg(test)]
 fn format_mgr_diff_summary(diffs: &[(usize, u32, u32)]) -> String {
     const MAX_PER_LINE: usize = 16;
     let shown = diffs.len().min(MAX_PER_LINE);
@@ -319,129 +335,6 @@ fn format_mgr_diff_summary(diffs: &[(usize, u32, u32)]) -> String {
         out.push_str(&format!(" (+{} more)", diffs.len() - MAX_PER_LINE));
     }
     out
-}
-
-fn run_game_probe_worker() {
-    let mut found_module = None;
-    for attempt in 0..30 {
-        if let Some(module) = find_game_module() {
-            found_module = Some(module);
-            break;
-        }
-        if attempt + 1 < 30 {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-    let Some(module) = found_module else {
-        log_line(
-            LogLevel::Warn,
-            "game module not found after 30 polls (15s); exiting read-only probe",
-        );
-        return;
-    };
-    log_line(
-        LogLevel::Info,
-        &format!(
-            "located game module: base=0x{:016x} image_size=0x{:x} sections={}",
-            module.base,
-            module.image_size,
-            module.sections.len()
-        ),
-    );
-
-    let resolved = match StationTableHook::probe_module(&module) {
-        HookStatus::Active(resolved) => {
-            log_line(
-                LogLevel::Info,
-                &format!(
-                    "sigscan active: init=0x{:x} mgr_init=0x{:x} submix_init=0x{:x} mgr_ptr_rva=0x{:x} submix_reg_rva=0x{:x} mixer_ptr_rva=0x{:x}",
-                    resolved.radio_init_class_rva,
-                    resolved.radio_mgr_init_rva,
-                    resolved.radio_submix_init_rva,
-                    resolved.radio_mgr_ptr_rva,
-                    resolved.submix_reg_rva,
-                    resolved.mixer_device_ptr_rva
-                ),
-            );
-            resolved
-        }
-        HookStatus::Passthrough(reason) => {
-            log_line(LogLevel::Warn, &format!("game-hooks passthrough: {reason}"));
-            return;
-        }
-    };
-
-    let mut first_snapshot = None;
-    for tick in 0..120 {
-        if let Some(snap) = StationTableHook::snapshot_stations(&resolved) {
-            if snap.num_stations > 0 {
-                first_snapshot = Some(snap);
-                break;
-            }
-        }
-        if tick + 1 < 120 {
-            std::thread::sleep(Duration::from_millis(1000));
-        }
-    }
-    let Some(snap) = first_snapshot else {
-        log_line(
-            LogLevel::Warn,
-            "timed out waiting for non-empty radio station table (120s)",
-        );
-        return;
-    };
-
-    log_line(
-        LogLevel::Info,
-        &format!(
-            "station snapshot: mgr=0x{:016x} num_stations={} num_visible={}",
-            snap.mgr_ptr, snap.num_stations, snap.num_visible
-        ),
-    );
-    for station in &snap.stations {
-        log_line(LogLevel::Info, &format_station_info_line(station));
-    }
-
-    if let Some(submix) = StationTableHook::snapshot_submix_indices(&resolved) {
-        log_line(
-            LogLevel::Info,
-            &format!(
-                "submix snapshot: registry=0x{:016x} mixer_ptr=0x{:016x}",
-                submix.registry_addr, submix.mixer_ptr
-            ),
-        );
-        for slot in &submix.slots {
-            log_line(
-                LogLevel::Info,
-                &format!(
-                    "submix slot={} RadioDjSc={} RadioDSP={} Radio_M={} Radio_S={}",
-                    slot.slot, slot.radio_dj_sc, slot.radio_dsp, slot.radio_m, slot.radio_s
-                ),
-            );
-        }
-    } else {
-        log_line(LogLevel::Warn, "submix registry unreadable");
-    }
-
-    let mut prev = StationTableHook::snapshot_mgr_header_u32s(snap.mgr_ptr);
-    let mut diff_logs = 0usize;
-    for _ in 0..90 {
-        std::thread::sleep(Duration::from_millis(1000));
-        let curr = StationTableHook::snapshot_mgr_header_u32s(snap.mgr_ptr);
-        let diffs = diff_u32_snapshots(&prev, &curr);
-        if !diffs.is_empty() {
-            diff_logs += 1;
-            log_line(
-                LogLevel::Info,
-                &format!("mgr diff #{diff_logs}: {}", format_mgr_diff_summary(&diffs)),
-            );
-            if diff_logs >= 25 {
-                break;
-            }
-        }
-        prev = curr;
-    }
-    log_line(LogLevel::Info, "read-only game probe finished");
 }
 
 fn has_valid_pe64_header(path: &Path) -> bool {

@@ -233,6 +233,16 @@ fn is_readable_protect(protect: u32) -> bool {
     )
 }
 
+fn is_writable_protect(protect: u32) -> bool {
+    if protect == 0 || (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+        return false;
+    }
+    matches!(
+        protect & 0xFF,
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
 fn virtual_query(addr: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     if addr > USER_SPACE_LIMIT {
         return None;
@@ -261,14 +271,12 @@ pub fn query_protect(addr: usize) -> Option<u32> {
     virtual_query(addr).map(|mbi| mbi.Protect)
 }
 
-/// Returns `true` iff `[addr, addr + len)` is entirely committed, readable, non-guard user memory.
-pub fn is_readable_range(addr: usize, len: usize) -> bool {
+fn check_range_protect(addr: usize, len: usize, pred: fn(u32) -> bool) -> bool {
     if addr == 0 {
         return false;
     }
     if len == 0 {
-        return virtual_query(addr)
-            .is_some_and(|mbi| mbi.State == MEM_COMMIT && is_readable_protect(mbi.Protect));
+        return virtual_query(addr).is_some_and(|mbi| mbi.State == MEM_COMMIT && pred(mbi.Protect));
     }
     let Some(end) = addr.checked_add(len) else {
         return false;
@@ -282,7 +290,7 @@ pub fn is_readable_range(addr: usize, len: usize) -> bool {
         let Some(mbi) = virtual_query(cur) else {
             return false;
         };
-        if mbi.State != MEM_COMMIT || !is_readable_protect(mbi.Protect) {
+        if mbi.State != MEM_COMMIT || !pred(mbi.Protect) {
             return false;
         }
         let region_base = mbi.BaseAddress as usize;
@@ -295,6 +303,16 @@ pub fn is_readable_range(addr: usize, len: usize) -> bool {
         cur = region_end;
     }
     true
+}
+
+/// Returns `true` iff `[addr, addr + len)` is entirely committed, readable, non-guard user memory.
+pub fn is_readable_range(addr: usize, len: usize) -> bool {
+    check_range_protect(addr, len, is_readable_protect)
+}
+
+/// Returns `true` iff `[addr, addr + len)` is entirely committed, writable, non-guard user memory.
+pub fn is_writable_range(addr: usize, len: usize) -> bool {
+    check_range_protect(addr, len, is_writable_protect)
 }
 
 /// Collects contiguous committed readable `(start_addr, len)` spans inside `[start, start + len)`.
@@ -344,6 +362,82 @@ pub(crate) fn read_copy<T: Copy>(addr: usize) -> Option<T> {
     // SAFETY: `is_readable_range` verified the full range is committed readable memory;
     // `read_unaligned` handles arbitrary offsets safely without alignment UB.
     Some(unsafe { core::ptr::read_unaligned(addr as *const T) })
+}
+
+pub(crate) fn write_copy<T: Copy>(addr: usize, value: T) -> bool {
+    if !is_writable_range(addr, size_of::<T>()) {
+        return false;
+    }
+    // SAFETY: `is_writable_range` verified the full range is committed writable memory;
+    // `write_unaligned` handles arbitrary offsets safely without alignment UB.
+    unsafe {
+        core::ptr::write_unaligned(addr as *mut T, value);
+    }
+    true
+}
+
+pub(crate) struct MatchedSignature<'a> {
+    pub rva: u32,
+    pub bytes: &'a [u8],
+}
+
+pub(crate) fn text_readable_spans(
+    module: &MappedGameModule,
+) -> Result<Vec<(usize, usize)>, String> {
+    if module.base == 0 || module.image_size < 0x1000 {
+        return Err("invalid module base or image size".to_owned());
+    }
+    let Some(text) = module.section(".text") else {
+        return Err("missing .text section".to_owned());
+    };
+    let Some(text_end_rva) =
+        (text.virtual_address as usize).checked_add(text.virtual_size as usize)
+    else {
+        return Err(".text section size overflow".to_owned());
+    };
+    if text.virtual_size == 0 || text_end_rva > module.image_size {
+        return Err(".text section exceeds module image_size".to_owned());
+    }
+    let Some(text_start) = module.base.checked_add(text.virtual_address as usize) else {
+        return Err(".text base address overflow".to_owned());
+    };
+    let spans = readable_spans(text_start, text.virtual_size as usize);
+    if spans.is_empty() {
+        return Err(".text section has no readable committed memory".to_owned());
+    }
+    Ok(spans)
+}
+
+pub(crate) fn find_unique_in_spans<'a>(
+    spans: &[(usize, usize)],
+    game_base: usize,
+    sig: &Signature,
+    label: &str,
+) -> Result<MatchedSignature<'a>, String> {
+    let mut found: Option<MatchedSignature<'a>> = None;
+
+    for &(span_start, span_len) in spans {
+        // SAFETY: `spans` come from `readable_spans`, guaranteed committed and readable.
+        let slice = unsafe { core::slice::from_raw_parts(span_start as *const u8, span_len) };
+        let Some(first_off) = scan_bytes(slice, sig) else {
+            continue;
+        };
+        if scan_bytes(&slice[first_off + 1..], sig).is_some() {
+            return Err(format!("{label} matched multiple times in .text"));
+        }
+        if found.is_some() {
+            return Err(format!("{label} matched multiple times across .text spans"));
+        }
+        let match_addr = span_start + first_off;
+        let rva = u32::try_from(match_addr - game_base)
+            .map_err(|_| format!("{label} match RVA overflow"))?;
+        found = Some(MatchedSignature {
+            rva,
+            bytes: &slice[first_off..],
+        });
+    }
+
+    found.ok_or_else(|| format!("{label} not found in .text"))
 }
 
 pub(crate) fn read_bytes_eq(addr: usize, expected: &[u8]) -> bool {
