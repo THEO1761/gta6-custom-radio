@@ -30,13 +30,14 @@ $ErrorActionPreference = 'Stop'
 function Get-LowerSha256 {
     param([Parameter(Mandatory = $true)][string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    $stream = [System.IO.File]::OpenRead($Path)
+    $stream = $null
     try {
+        $stream = [System.IO.File]::OpenRead($Path)
         $hashBytes = $sha.ComputeHash($stream)
         return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
     }
     finally {
-        $stream.Dispose()
+        if ($null -ne $stream) { $stream.Dispose() }
         $sha.Dispose()
     }
 }
@@ -52,7 +53,7 @@ function Write-Utf8NoBom {
 
 function Get-CanonicalFullPath {
     param([Parameter(Mandatory = $true)][string]$Path)
-    return [System.IO.Path]::GetFullPath($Path)
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
 function Copy-FileIfDistinct {
@@ -146,7 +147,7 @@ function Initialize-RadioScaffold {
 
 function Get-JsonPropertyValue {
     param(
-        [Parameter(Mandatory = $true)]$Object,
+        [AllowNull()]$Object,
         [Parameter(Mandatory = $true)][string]$Name
     )
     if ($null -eq $Object) {
@@ -286,6 +287,6 @@ try {
     }
 }
 catch {
-    Write-Error $_.Exception.Message
+    Write-Error $_.Exception.Message -ErrorAction Continue
     exit 1
 }

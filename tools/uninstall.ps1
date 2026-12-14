@@ -31,20 +31,26 @@ $ErrorActionPreference = 'Stop'
 function Get-LowerSha256 {
     param([Parameter(Mandatory = $true)][string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    $stream = [System.IO.File]::OpenRead($Path)
+    $stream = $null
     try {
+        $stream = [System.IO.File]::OpenRead($Path)
         $hashBytes = $sha.ComputeHash($stream)
         return ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
     }
     finally {
-        $stream.Dispose()
+        if ($null -ne $stream) { $stream.Dispose() }
         $sha.Dispose()
     }
 }
 
+function Get-CanonicalFullPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
 function Get-JsonPropertyValue {
     param(
-        [Parameter(Mandatory = $true)]$Object,
+        [AllowNull()]$Object,
         [Parameter(Mandatory = $true)][string]$Name
     )
     if ($null -eq $Object) {
@@ -90,7 +96,7 @@ try {
         if (-not (Test-Path -LiteralPath $GameDir -PathType Container)) {
             throw "Game directory not found: $GameDir"
         }
-        $resolvedGameDir = [System.IO.Path]::GetFullPath($GameDir)
+        $resolvedGameDir = Get-CanonicalFullPath -Path $GameDir
 
         $origDll = Join-Path $resolvedGameDir 'libHttpClient.GDK.orig.dll'
         $targetDll = Join-Path $resolvedGameDir 'libHttpClient.GDK.dll'
@@ -137,7 +143,7 @@ try {
         if (-not (Test-Path -LiteralPath $ModsDir -PathType Container)) {
             throw "Mods directory not found: $ModsDir"
         }
-        $resolvedModsDir = [System.IO.Path]::GetFullPath($ModsDir)
+        $resolvedModsDir = Get-CanonicalFullPath -Path $ModsDir
 
         $modDll = Join-Path $resolvedModsDir 'gta6_custom_radio.dll'
         $customRadioDir = Join-Path $resolvedModsDir 'CustomRadio'
@@ -161,6 +167,6 @@ try {
     }
 }
 catch {
-    Write-Error $_.Exception.Message
+    Write-Error $_.Exception.Message -ErrorAction Continue
     exit 1
 }

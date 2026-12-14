@@ -29,9 +29,9 @@ Stream your own local music stations through GTA VI's native vehicle/on-foot aud
   - **20 Stock Music Stations**: Native Next Track (`AddTimeOffset`) and clean Current-Track Restart (`SeekToTrackTime(0.0)`) on Previous Track.
   - **2 Talk Stations (*WKTT*, *The Wipe*)**: Automatically excluded from skipping so talk shows are never disrupted.
 - **Native HUD Integration & Cover Staging**:
-  - Updates native `fwLocalisedString::GetString` labels (station name, track title, artist) via lock-free 32-slot UTF-8 ring buffers with automatic Windows CJK UI language detection and Latin fallback.
-  - Flashes `2.5 s` transient status tags (`[Shuffle]`/`[随机]`, `[Paused]`, `[Reload]`/`[已重载]`).
-  - Loads and normalizes station artwork (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, auto-detecting `icon.*`) to `256×256` RGBA with a Rockstar-style monochrome fallback.
+  - Overrides custom station names live in native `fwLocalisedString::GetString` (`slot.name_hash`) via lock-free 32-slot UTF-8 ring buffers with automatic Windows CJK UI language detection and Latin fallback.
+  - Stages track title, artist, and `2.5 s` transient status tags (`[Shuf]`/`[随机]`, `[Seq]`/`[顺序]`, `[Rep1]`/`[单曲循环]`, `[Paused]`, `[Reload]`/`[已重载]`) in `HudMetadataHook` (ready once per-track GXT2 hashes are mapped).
+  - Loads and normalizes station artwork (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, auto-detecting `icon.*`) to `256×256` RGBA with a Rockstar-style monochrome fallback (staged in `< 8 MB` RAM pending a future Scarlett TXD bridge; zero DX12 `Present` hooks).
 - **Live ~1s Hot-Reload & Companion Desktop GUI**:
   - Edits to `custom_radio.toml` (UTF-8, BOM-safe) hot-reload automatically within ~1 second without restarting the game.
   - Includes **`gta6-radio-manager.exe`**, a standalone `egui` visual manager for configuring playlists, previews, shortcuts, and one-click deployment.

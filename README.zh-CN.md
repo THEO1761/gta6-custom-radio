@@ -29,9 +29,9 @@
   - **20 个官方音乐电台**：原生支持下一首（`AddTimeOffset`）以及上一首重头重播当前曲目（`SeekToTrackTime(0.0)`）。
   - **2 个官方脱口秀电台（*WKTT*、*The Wipe*）**：自动排除切歌，避免打断脱口秀节目。
 - **原生 HUD 文本与封面缓存**：
-  - 通过无锁 32 槽 UTF-8 环形缓冲区更新 `fwLocalisedString::GetString`（电台名、歌名、歌手），自动检测系统 CJK 语言环境并在非 CJK 字体下优雅降级为 Latin/ASCII。
-  - 切换模式、暂停或热重载配置时显示 `2.5 s` 状态提示标签（`[随机]`、`[顺序]`、`[单曲循环]`、`[已重载]`、`[Paused]`）。
-  - 支持 `.png`、`.jpg`、`.jpeg`、`.bmp`、`.webp` 封面（自动检测歌单目录内 `icon.*`），裁剪缩放至 `256×256` RGBA，缺失封面时生成 Rockstar 风格黑白几何封面。
+  - 通过无锁 32 槽 UTF-8 环形缓冲区在原生 `fwLocalisedString::GetString` 中实时覆写自定义电台名称（`slot.name_hash`），自动检测系统 CJK 语言环境并在非 CJK 字体下优雅降级为 Latin/ASCII。
+  - 在 `HudMetadataHook` 中同步暂存歌名、歌手与 `2.5 s` 状态提示标签（`[随机]`/`[Shuf]`、`[顺序]`/`[Seq]`、`[单曲循环]`/`[Rep1]`、`[已重载]`/`[Reload]`、`[Paused]`），等待后续映射曲目 GXT2 哈希即可直出。
+  - 支持 `.png`、`.jpg`、`.jpeg`、`.bmp`、`.webp` 封面（自动检测歌单目录内 `icon.*`），裁剪缩放至 `256×256` RGBA（缺失时生成 Rockstar 风格黑白几何封面），安全暂存于 `< 8 MB` 内存中以待后续接入 Scarlett TXD 桥接（零 DX12 `Present` Hook）。
 - **~1 秒配置热重载 & 图形化管理器 GUI**：
   - 运行中修改 `custom_radio.toml`（UTF-8，兼容 BOM）后约 1 秒内自动热重载生效。
   - 附带独立桌面管理器 **`gta6-radio-manager.exe`**（基于 `egui`），零代码编辑歌单、试扫曲目标签、预览封面并一键部署。

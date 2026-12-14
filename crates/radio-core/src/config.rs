@@ -304,14 +304,22 @@ impl ConfigWatcher {
             return None;
         }
 
-        // Update seen stamp before parsing so repeated polls do not spam errors for one bad save.
-        self.last_stamp = stamp;
         match RadioConfig::load_or_default(&self.path) {
             Ok(cfg) => {
+                self.last_stamp = stamp;
                 self.current = cfg.clone();
                 Some(Ok(cfg))
             }
-            Err(err) => Some(Err(err)),
+            Err(err @ ConfigError::Parse { .. }) => {
+                // Record stamp on parse error so one malformed save does not spam logs every second.
+                self.last_stamp = stamp;
+                Some(Err(err))
+            }
+            Err(err) => {
+                // Keep previous stamp on transient ConfigError::Io (e.g. Windows sharing lock)
+                // so the next 1 s poll retries automatically once the file is unlocked.
+                Some(Err(err))
+            }
         }
     }
 }
