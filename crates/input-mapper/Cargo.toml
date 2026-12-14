@@ -3,3 +3,13 @@ name = "input-mapper"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+radio-core = { path = "../radio-core" }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,193 @@
+//! XInput gamepad and Win32 keyboard polling backends running on a ~100 Hz thread.
+
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+use crate::bindings::{pad_bits, InputBindings, RadioAction};
+use crate::state_machine::ChordDetector;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const TRIGGER_THRESHOLD: u8 = 128;
+const XINPUT_MAX_USERS: u32 = 4;
+const ERROR_SUCCESS: u32 = 0;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XInputGamepad {
+    w_buttons: u16,
+    b_left_trigger: u8,
+    b_right_trigger: u8,
+    s_thumb_lx: i16,
+    s_thumb_ly: i16,
+    s_thumb_rx: i16,
+    s_thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XInputState {
+    dw_packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+type XInputGetStateFn =
+    unsafe extern "system" fn(dw_user_index: u32, p_state: *mut XInputState) -> u32;
+
+struct XInputLoader {
+    module: HMODULE,
+    get_state: Option<XInputGetStateFn>,
+}
+
+impl XInputLoader {
+    fn load() -> Self {
+        for dll in ["xinput1_4.dll", "xinput9_1_0.dll"] {
+            let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if module.is_null() {
+                continue;
+            }
+            let proc = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast()) };
+            if let Some(addr) = proc {
+                let get_state: XInputGetStateFn = unsafe {
+                    std::mem::transmute::<*const c_void, XInputGetStateFn>(addr as *const c_void)
+                };
+                return Self {
+                    module,
+                    get_state: Some(get_state),
+                };
+            }
+            unsafe {
+                FreeLibrary(module);
+            }
+        }
+        Self {
+            module: null_mut(),
+            get_state: None,
+        }
+    }
+
+    fn poll_pad_mask(&self) -> u16 {
+        let Some(get_state) = self.get_state else {
+            return 0;
+        };
+
+        let mut combined = 0u16;
+        for user in 0..XINPUT_MAX_USERS {
+            let mut state = XInputState::default();
+            if unsafe { get_state(user, &mut state) } == ERROR_SUCCESS {
+                let mut mask = state.gamepad.w_buttons & !(pad_bits::LT | pad_bits::RT);
+                if state.gamepad.b_left_trigger >= TRIGGER_THRESHOLD {
+                    mask |= pad_bits::LT;
+                }
+                if state.gamepad.b_right_trigger >= TRIGGER_THRESHOLD {
+                    mask |= pad_bits::RT;
+                }
+                combined |= mask;
+            }
+        }
+        combined
+    }
+}
+
+impl Drop for XInputLoader {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            unsafe {
+                FreeLibrary(self.module);
+            }
+            self.module = null_mut();
+        }
+    }
+}
+
+fn is_current_process_focused() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut fg_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut fg_pid) };
+    fg_pid != 0 && fg_pid == unsafe { GetCurrentProcessId() }
+}
+
+fn poll_pressed_vks(tracked_vks: &[u16], out: &mut Vec<u16>) {
+    out.clear();
+    for &vk in tracked_vks {
+        if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+            out.push(vk);
+        }
+    }
+}
+
+/// Background polling runner that feeds detected `RadioAction`s into an `mpsc::Sender`.
+pub struct InputRunner {
+    running: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl InputRunner {
+    /// Spawns a lightweight ~100 Hz input polling thread until `running` becomes `false`.
+    pub fn spawn(
+        bindings: InputBindings,
+        tx: Sender<RadioAction>,
+        running: Arc<AtomicBool>,
+    ) -> Self {
+        let thread_running = Arc::clone(&running);
+        let tracked_vks = bindings.tracked_vks();
+
+        let handle = thread::Builder::new()
+            .name("input-mapper".to_owned())
+            .spawn(move || {
+                let xinput = XInputLoader::load();
+                let mut detector = ChordDetector::new(bindings);
+                let mut pressed_vks = Vec::with_capacity(tracked_vks.len());
+                let start = Instant::now();
+
+                while thread_running.load(Ordering::Relaxed) {
+                    let pad_mask = xinput.poll_pad_mask();
+                    let focused = is_current_process_focused();
+                    poll_pressed_vks(&tracked_vks, &mut pressed_vks);
+                    let now_ms = start.elapsed().as_millis() as u64;
+
+                    if let Some(action) = detector.poll(pad_mask, &pressed_vks, focused, now_ms) {
+                        if tx.send(action).is_err() {
+                            break;
+                        }
+                    }
+
+                    thread::sleep(POLL_INTERVAL);
+                }
+            })
+            .expect("failed to spawn input-mapper thread");
+
+        Self {
+            running,
+            handle: Some(handle),
+        }
+    }
+
+    /// Signals the polling thread to exit and waits for it to join.
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for InputRunner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
