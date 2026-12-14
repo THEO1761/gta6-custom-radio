@@ -657,11 +657,12 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             let has_ctext = hud.has_ctext_hook();
             let has_track_hashes = hud.has_track_hash_hooks();
             let has_inner_track = hud.has_inner_track_hash_hooks();
+            let cjk_enabled = game_hooks::detect_system_cjk_support();
             ctrl.attach_hud(hud, &activated);
             log_line(
                 LogLevel::Info,
                 &format!(
-                    "installed native HUD metadata hooks (GetString=true, Resolve={has_resolve}, CText_GetByHash={has_ctext}, track_outer={has_track_hashes}, track_inner={has_inner_track}, {} slot(s) bound)",
+                    "installed native HUD metadata hooks (GetString=true, Resolve={has_resolve}, CText_GetByHash={has_ctext}, track_outer={has_track_hashes}, track_inner={has_inner_track}, cjk={cjk_enabled}, {} slot(s) bound)",
                     activated.slots.len()
                 ),
             );

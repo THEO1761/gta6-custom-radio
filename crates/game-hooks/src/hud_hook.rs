@@ -123,13 +123,31 @@ pub fn is_cjk_lang_id(lang_id: u16) -> bool {
     matches!(lang_id & 0x03FF, 0x04 | 0x11 | 0x12)
 }
 
-/// Queries the OS UI language (`GetUserDefaultUILanguage` on Windows) to detect CJK support.
+/// Returns `true` when a Windows ANSI code page (`GetACP`) is CJK:
+/// Simplified Chinese (`936`, `54936`), Traditional Chinese (`950`), Japanese (`932`), or Korean (`949`).
+pub fn is_cjk_code_page(code_page: u32) -> bool {
+    matches!(code_page, 932 | 936 | 949 | 950 | 54936)
+}
+
+/// Queries Windows UI languages, system/user locales, and ANSI code page (`GetACP`) to detect CJK support.
+///
+/// Checking all five signals handles common setups where Windows UI is English (`0x0409`) while
+/// system locale / non-Unicode code page is Simplified Chinese (`0x0804` / `CP936`) and GTA VI runs in Chinese.
 pub fn detect_system_cjk_support() -> bool {
     #[cfg(windows)]
     {
-        // SAFETY: `GetUserDefaultUILanguage` takes no arguments and returns a Win32 `LANGID`.
-        let lang_id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
-        is_cjk_lang_id(lang_id)
+        use windows_sys::Win32::Globalization::{
+            GetACP, GetSystemDefaultLangID, GetSystemDefaultUILanguage, GetUserDefaultLangID,
+            GetUserDefaultUILanguage,
+        };
+        // SAFETY: All five Win32 globalization queries take no arguments and are thread-safe.
+        unsafe {
+            is_cjk_lang_id(GetUserDefaultUILanguage())
+                || is_cjk_lang_id(GetSystemDefaultUILanguage())
+                || is_cjk_lang_id(GetUserDefaultLangID())
+                || is_cjk_lang_id(GetSystemDefaultLangID())
+                || is_cjk_code_page(GetACP())
+        }
     }
     #[cfg(not(windows))]
     {
@@ -146,15 +164,31 @@ pub fn monotonic_now_ms() -> u64 {
 
 /// Sanitizes HUD display text for the active game font locale.
 ///
-/// - `cjk_supported == true`: preserves UTF-8 CJK text verbatim while stripping NUL bytes and
-///   control characters (`< 0x20`, `0x7F`, C1 controls).
+/// - `cjk_supported == true`: preserves UTF-8 CJK text while stripping NUL/control/zero-width
+///   characters and normalizing CJK ideographic comma (`、`, commonly used between multiple artists)
+///   to `", "` so condensed HUD fonts never draw missing-glyph placeholders.
 /// - `cjk_supported == false`: keeps ASCII printable + basic Latin-1 characters, normalizes known
-///   CJK mode tags and typographic punctuation, replaces runs of unrenderable non-Latin glyphs
-///   with `?`, and falls back to `"Custom Track"` if non-empty input degrades to empty or
-///   punctuation-only.
+///   CJK mode tags and fullwidth/typographic punctuation (including `、` / `，` -> `", "`), replaces
+///   runs of unrenderable non-Latin glyphs with `?`, and falls back to `"Custom Track"` if non-empty
+///   input degrades to empty or punctuation-only.
 pub fn sanitize_for_locale(text: &str, cjk_supported: bool) -> String {
     if cjk_supported {
-        return text.chars().filter(|&c| !is_stripped_control(c)).collect();
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if is_stripped_control(c) {
+                continue;
+            }
+            if c == '\u{3001}' {
+                out.push(',');
+                if !matches!(chars.peek(), Some(' ' | '\u{00A0}' | '\u{3000}')) {
+                    out.push(' ');
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
     }
 
     let cleaned: String = text.chars().filter(|&c| !is_stripped_control(c)).collect();
@@ -172,14 +206,80 @@ pub fn sanitize_for_locale(text: &str, cjk_supported: bool) -> String {
     let mut had_unrenderable = false;
     let mut prev_question = false;
     let mut has_latin_alnum = false;
+    let mut chars = normalized.chars().peekable();
 
-    for c in normalized.chars() {
+    while let Some(c) = chars.next() {
         if is_stripped_control(c) {
             continue;
         }
         match c {
             '\u{00A0}' | '\u{3000}' => {
                 out.push(' ');
+                prev_question = false;
+            }
+            '\u{3001}' | '\u{FF0C}' => {
+                out.push(',');
+                if !matches!(chars.peek(), Some(' ' | '\u{00A0}' | '\u{3000}')) {
+                    out.push(' ');
+                }
+                prev_question = false;
+            }
+            '\u{FF1B}' => {
+                out.push(';');
+                if !matches!(chars.peek(), Some(' ' | '\u{00A0}' | '\u{3000}')) {
+                    out.push(' ');
+                }
+                prev_question = false;
+            }
+            '\u{FF1A}' => {
+                out.push(':');
+                if !matches!(chars.peek(), Some(' ' | '\u{00A0}' | '\u{3000}')) {
+                    out.push(' ');
+                }
+                prev_question = false;
+            }
+            '\u{FF0F}' => {
+                out.push_str(" / ");
+                prev_question = false;
+            }
+            '\u{FF08}' => {
+                out.push('(');
+                prev_question = false;
+            }
+            '\u{FF09}' => {
+                out.push(')');
+                prev_question = false;
+            }
+            '\u{3010}' => {
+                out.push('[');
+                prev_question = false;
+            }
+            '\u{3011}' => {
+                out.push(']');
+                prev_question = false;
+            }
+            '\u{300A}' => {
+                out.push('<');
+                prev_question = false;
+            }
+            '\u{300B}' => {
+                out.push('>');
+                prev_question = false;
+            }
+            '\u{FF06}' => {
+                out.push('&');
+                prev_question = false;
+            }
+            '\u{FF01}' => {
+                out.push('!');
+                prev_question = false;
+            }
+            '\u{FF1F}' => {
+                out.push('?');
+                prev_question = true;
+            }
+            '\u{00B7}' | '\u{2022}' | '\u{30FB}' => {
+                out.push('.');
                 prev_question = false;
             }
             '\u{2013}' | '\u{2014}' | '\u{2015}' => {
@@ -257,7 +357,12 @@ fn resolve_e8_call_target_rva(call_rva: u32, bytes: &[u8]) -> Option<u32> {
 
 #[inline]
 fn is_stripped_control(c: char) -> bool {
-    c == '\0' || (c as u32) < 0x20 || c == '\u{007F}' || ('\u{0080}'..='\u{009F}').contains(&c)
+    c == '\0'
+        || (c as u32) < 0x20
+        || c == '\u{007F}'
+        || ('\u{0080}'..='\u{009F}').contains(&c)
+        || ('\u{200B}'..='\u{200F}').contains(&c)
+        || c == '\u{FEFF}'
 }
 
 struct RingSlotBuf(UnsafeCell<[u8; FIELD_BUF_BYTES]>);

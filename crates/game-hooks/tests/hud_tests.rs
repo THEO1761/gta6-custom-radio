@@ -10,8 +10,8 @@ static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use game_hooks::audio_hook::HookError;
 use game_hooks::hud_hook::{
-    detect_system_cjk_support, format_artist_with_banner, is_cjk_lang_id, mode_banner_tag,
-    monotonic_now_ms, sanitize_for_locale, HudMetadataHook, BANNER_DURATION_MS,
+    detect_system_cjk_support, format_artist_with_banner, is_cjk_code_page, is_cjk_lang_id,
+    mode_banner_tag, monotonic_now_ms, sanitize_for_locale, HudMetadataHook, BANNER_DURATION_MS,
     CUSTOM_ARTIST_HASHES, CUSTOM_TITLE_HASHES, RELOAD_BANNER_TAG, SIG_CALL_GET_TRACK_ARTIST_HASH,
     SIG_CALL_GET_TRACK_TITLE_HASH, SIG_CTEXT_GET_BY_HASH, SIG_LOCALISED_STRING_GET,
     SIG_LOCALISED_STRING_RESOLVE,
@@ -106,6 +106,32 @@ fn test_locale_fallback_replaces_unrenderable_cjk() {
         "[Repeat] Artist"
     );
     assert_eq!(sanitize_for_locale("", false), "");
+
+    // Multi-artist ideographic comma (`、`) and fullwidth punctuation must never degrade to `?`!
+    assert_eq!(
+        sanitize_for_locale("The Weeknd、JENNIE、Lily-Rose Depp", true),
+        "The Weeknd, JENNIE, Lily-Rose Depp"
+    );
+    assert_eq!(
+        sanitize_for_locale("The Weeknd、JENNIE、Lily-Rose Depp", false),
+        "The Weeknd, JENNIE, Lily-Rose Depp"
+    );
+    assert_eq!(
+        sanitize_for_locale("周杰伦、费玉清", true),
+        "周杰伦, 费玉清"
+    );
+    assert_eq!(
+        sanitize_for_locale("Artist A，Artist B／Artist C（Live）", false),
+        "Artist A, Artist B / Artist C(Live)"
+    );
+    assert_eq!(sanitize_for_locale("A\u{200B}B\u{FEFF}C", true), "ABC");
+
+    assert!(is_cjk_code_page(936));
+    assert!(is_cjk_code_page(950));
+    assert!(is_cjk_code_page(932));
+    assert!(is_cjk_code_page(949));
+    assert!(is_cjk_code_page(54936));
+    assert!(!is_cjk_code_page(1252));
 }
 
 #[test]

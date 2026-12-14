@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use lofty::config::ParseOptions;
 use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, ItemKey};
 
 const SUPPORTED_EXTENSIONS: [&str; 7] = ["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus"];
 
@@ -56,16 +56,33 @@ fn read_tags_via_lofty(path: &Path) -> Option<(Option<String>, Option<String>)> 
         .or_else(|| tagged_file.first_tag())?;
 
     let title = tag.title().and_then(|s| clean_tag_text(&s));
-    let artist = tag.artist().and_then(|s| clean_tag_text(&s));
+    let mut artist_parts: Vec<String> = Vec::new();
+    for raw in tag.get_strings(ItemKey::TrackArtist) {
+        if let Some(cleaned) = clean_tag_text(raw) {
+            if !artist_parts.iter().any(|existing| existing == &cleaned) {
+                artist_parts.push(cleaned);
+            }
+        }
+    }
+    let artist = if !artist_parts.is_empty() {
+        Some(artist_parts.join(", "))
+    } else {
+        tag.artist().and_then(|s| clean_tag_text(&s))
+    };
     Some((title, artist))
 }
 
 fn clean_tag_text(raw: &str) -> Option<String> {
-    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-    if trimmed.is_empty() {
+    // ID3v2.4 multi-value frames (e.g. multi-artist TPE1) separate values with embedded NUL bytes.
+    let parts: Vec<&str> = raw
+        .split('\0')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
         None
     } else {
-        Some(trimmed.to_owned())
+        Some(parts.join(", "))
     }
 }
 

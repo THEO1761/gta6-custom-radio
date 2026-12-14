@@ -8,8 +8,8 @@ pub mod stock_skip;
 
 pub use audio_hook::HookError;
 pub use hud_hook::{
-    detect_system_cjk_support, format_artist_with_banner, is_cjk_lang_id, mode_banner_tag,
-    monotonic_now_ms, sanitize_for_locale, HudMetadataHook, BANNER_DURATION_MS,
+    detect_system_cjk_support, format_artist_with_banner, is_cjk_code_page, is_cjk_lang_id,
+    mode_banner_tag, monotonic_now_ms, sanitize_for_locale, HudMetadataHook, BANNER_DURATION_MS,
     CUSTOM_ARTIST_HASHES, CUSTOM_TITLE_HASHES, RELOAD_BANNER_TAG, SIG_CALL_GET_TRACK_ARTIST_HASH,
     SIG_CALL_GET_TRACK_TITLE_HASH, SIG_CTEXT_GET_BY_HASH, SIG_LOCALISED_STRING_GET,
     SIG_LOCALISED_STRING_RESOLVE,
