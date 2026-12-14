@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 
-use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetProcAddress, LoadLibraryW,
 };
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows_sys::Win32::System::Threading::CreateThread;
 
 use logger::{init_logger, log_line, LogLevel};
 
@@ -30,12 +31,51 @@ static ORIG_PROCS: [AtomicUsize; EXPORT_COUNT] = [const { AtomicUsize::new(0) };
 static SELF_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static BOOTSTRAP_ONCE: Once = Once::new();
 
+/// Returns `true` iff `path`'s file name matches `libHttpClient.GDK.dll` ASCII case-insensitively.
+pub fn is_proxy_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("libhttpclient.gdk.dll"))
+}
+
+/// Resolves `custom_radio.toml` in priority order:
+/// `<dll_dir>\custom_radio.toml` -> `<appdata_dir>\GTA6CustomRadio\custom_radio.toml` ->
+/// `<game_root>\custom_radio.toml`, falling back to `<dll_dir>\custom_radio.toml`.
+pub fn resolve_config_path(
+    dll_dir: &Path,
+    appdata_dir: Option<&Path>,
+    game_root: Option<&Path>,
+) -> PathBuf {
+    let dll_cfg = dll_dir.join("custom_radio.toml");
+    if dll_cfg.is_file() {
+        return dll_cfg;
+    }
+    if let Some(appdata) = appdata_dir {
+        let appdata_cfg = appdata.join("GTA6CustomRadio").join("custom_radio.toml");
+        if appdata_cfg.is_file() {
+            return appdata_cfg;
+        }
+    }
+    if let Some(root) = game_root {
+        let game_cfg = root.join("custom_radio.toml");
+        if game_cfg.is_file() {
+            return game_cfg;
+        }
+    }
+    dll_cfg
+}
+
 /// Safe fallback stub returned when `libHttpClient.GDK.orig.dll` or an export is missing.
+///
+/// # Safety
+/// Safe to invoke via any C ABI function pointer signature that returns an `HRESULT` (`i32`)
+/// when ignoring arguments and failing cleanly with `E_FAIL`.
 pub unsafe extern "C" fn fallback_efail() -> i32 {
     E_FAIL
 }
 
-/// Minimal DLL entry point; stores `HMODULE` and disables thread notifications under loader lock.
+/// Minimal DLL entry point; stores `HMODULE`, disables thread notifications, and for native
+/// mod plugins (`!is_proxy_filename`) spawns a detached bootstrap thread outside loader lock.
 extern "system" fn dll_main_impl(
     hinst_dll: HMODULE,
     fdw_reason: u32,
@@ -46,8 +86,75 @@ extern "system" fn dll_main_impl(
         unsafe {
             DisableThreadLibraryCalls(hinst_dll);
         }
+        if let Some(self_path) = self_module_path() {
+            if !is_proxy_filename(&self_path) {
+                let thread = unsafe {
+                    CreateThread(
+                        core::ptr::null(),
+                        0,
+                        Some(native_mod_thread_proc),
+                        core::ptr::null_mut(),
+                        0,
+                        core::ptr::null_mut(),
+                    )
+                };
+                if !thread.is_null() {
+                    unsafe {
+                        CloseHandle(thread);
+                    }
+                }
+            }
+        }
     }
     1
+}
+
+unsafe extern "system" fn native_mod_thread_proc(_param: *mut core::ffi::c_void) -> u32 {
+    BOOTSTRAP_ONCE.call_once(bootstrap_native_mod);
+    0
+}
+
+fn bootstrap_native_mod() {
+    let self_path = self_module_path();
+    let dll_dir = self_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let appdata_dir = std::env::var_os("APPDATA").map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    let fallback_log_root = appdata_dir.as_ref().map(|dir| dir.join("GTA6CustomRadio"));
+    let logger_ready = dll_dir
+        .as_deref()
+        .is_some_and(|dir| init_logger(dir, LogLevel::Info).is_ok())
+        || fallback_log_root
+            .as_deref()
+            .is_some_and(|dir| init_logger(dir, LogLevel::Info).is_ok());
+
+    if logger_ready {
+        let effective_dll_dir = dll_dir
+            .as_deref()
+            .or(exe_dir.as_deref())
+            .unwrap_or_else(|| Path::new("."));
+        let cfg_path = resolve_config_path(
+            effective_dll_dir,
+            appdata_dir.as_deref(),
+            exe_dir.as_deref(),
+        );
+        log_line(
+            LogLevel::Info,
+            &format!(
+                "native mod plugin bootstrap starting outside loader lock (module={}, config={})",
+                self_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<unknown>".to_owned()),
+                cfg_path.display()
+            ),
+        );
+    }
 }
 
 extern "C" fn resolve_and_bootstrap(idx: usize) -> usize {
@@ -63,7 +170,7 @@ extern "C" fn resolve_and_bootstrap(idx: usize) -> usize {
     }
 }
 
-fn self_module_dir() -> Option<PathBuf> {
+fn self_module_path() -> Option<PathBuf> {
     let hmod = SELF_HMODULE.load(Ordering::Acquire);
     if hmod == 0 {
         return None;
@@ -77,13 +184,17 @@ fn self_module_dir() -> Option<PathBuf> {
         }
         if len < buf.len() {
             let os = OsString::from_wide(&buf[..len]);
-            return PathBuf::from(os).parent().map(Path::to_path_buf);
+            return Some(PathBuf::from(os));
         }
         if buf.len() >= 32_768 {
             return None;
         }
         buf.resize(buf.len() * 2, 0);
     }
+}
+
+fn self_module_dir() -> Option<PathBuf> {
+    self_module_path().and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
@@ -103,7 +214,7 @@ fn candidate_dirs() -> Vec<PathBuf> {
     {
         push_unique(&mut dirs, dir);
     }
-    if let Some(dir) = std::env::current_dir().ok() {
+    if let Ok(dir) = std::env::current_dir() {
         push_unique(&mut dirs, dir);
     }
     dirs
@@ -361,5 +472,65 @@ mod tests {
             unsafe { core::mem::transmute(THUNK_FNS[127]) };
         let res2 = unsafe { thunk_flt(1.5, -2.25, 3.125, 4.0625, 0xCAFE_BABE_DEAD_BEEF) };
         assert_eq!(res2, 0x0000_7777);
+    }
+
+    #[test]
+    fn test_is_proxy_filename_matches_case_insensitively() {
+        assert!(is_proxy_filename(Path::new(
+            r"C:\Games\GTA6\libHttpClient.GDK.dll"
+        )));
+        assert!(is_proxy_filename(Path::new("libhttpclient.gdk.dll")));
+        assert!(is_proxy_filename(Path::new("LIBHTTPCLIENT.GDK.DLL")));
+        assert!(!is_proxy_filename(Path::new(
+            r"D:\vodka\mods\gta6_custom_radio.dll"
+        )));
+        assert!(!is_proxy_filename(Path::new("libHttpClient.GDK.orig.dll")));
+        assert!(!is_proxy_filename(Path::new("")));
+    }
+
+    #[test]
+    fn test_resolve_config_path_priority_and_fallback() {
+        let base = unique_temp_file("proxy_cfg_resolve");
+        let dll_dir = base.join("mods");
+        let appdata_dir = base.join("appdata");
+        let game_root = base.join("game");
+        std::fs::create_dir_all(&dll_dir).unwrap();
+        std::fs::create_dir_all(appdata_dir.join("GTA6CustomRadio")).unwrap();
+        std::fs::create_dir_all(&game_root).unwrap();
+
+        let dll_cfg = dll_dir.join("custom_radio.toml");
+        let appdata_cfg = appdata_dir
+            .join("GTA6CustomRadio")
+            .join("custom_radio.toml");
+        let game_cfg = game_root.join("custom_radio.toml");
+
+        // 4. Fallback when none exist
+        assert_eq!(
+            resolve_config_path(&dll_dir, Some(&appdata_dir), Some(&game_root)),
+            dll_cfg
+        );
+
+        // 3. Game root when only game_root exists
+        std::fs::write(&game_cfg, "").unwrap();
+        assert_eq!(
+            resolve_config_path(&dll_dir, Some(&appdata_dir), Some(&game_root)),
+            game_cfg
+        );
+
+        // 2. AppData overrides game_root
+        std::fs::write(&appdata_cfg, "").unwrap();
+        assert_eq!(
+            resolve_config_path(&dll_dir, Some(&appdata_dir), Some(&game_root)),
+            appdata_cfg
+        );
+
+        // 1. DLL dir overrides AppData and game_root
+        std::fs::write(&dll_cfg, "").unwrap();
+        assert_eq!(
+            resolve_config_path(&dll_dir, Some(&appdata_dir), Some(&game_root)),
+            dll_cfg
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
