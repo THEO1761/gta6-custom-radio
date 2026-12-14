@@ -9,6 +9,7 @@ name = "proxy_libhttpclient"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+game-hooks = { path = "../game-hooks" }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",

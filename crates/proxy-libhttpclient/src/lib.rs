@@ -9,7 +9,10 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
+use std::time::Duration;
 
+use game_hooks::sigscan::find_game_module;
+use game_hooks::stations::{HookStatus, StationInfo, StationTableHook};
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetProcAddress, LoadLibraryW,
@@ -30,6 +33,7 @@ static ORIG_PROCS: [AtomicUsize; EXPORT_COUNT] = [const { AtomicUsize::new(0) };
 
 static SELF_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static BOOTSTRAP_ONCE: Once = Once::new();
+static PROBE_ONCE: Once = Once::new();
 
 /// Returns `true` iff `path`'s file name matches `libHttpClient.GDK.dll` ASCII case-insensitively.
 pub fn is_proxy_filename(path: &Path) -> bool {
@@ -154,6 +158,7 @@ fn bootstrap_native_mod() {
                 cfg_path.display()
             ),
         );
+        spawn_game_probe_once();
     }
 }
 
@@ -222,26 +227,221 @@ fn candidate_dirs() -> Vec<PathBuf> {
 
 fn bootstrap() {
     let dirs = candidate_dirs();
-    if let Some(log_root) = dirs.iter().find(|d| d.is_dir()) {
-        let _ = init_logger(log_root, LogLevel::Info);
+    let mut logger_ready = dirs
+        .iter()
+        .find(|d| d.is_dir())
+        .is_some_and(|log_root| init_logger(log_root, LogLevel::Info).is_ok());
+    if !logger_ready {
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            logger_ready = init_logger(&appdata.join("GTA6CustomRadio"), LogLevel::Info).is_ok();
+        }
     }
     log_line(
         LogLevel::Info,
         "proxy-libhttpclient bootstrap starting outside loader lock",
     );
 
-    for dir in &dirs {
-        if let Ok(table) = try_load_orig_for_dir(dir) {
-            commit_table(&table);
-            return;
-        }
+    if let Some(table) = dirs.iter().find_map(|dir| try_load_orig_for_dir(dir).ok()) {
+        commit_table(&table);
+    } else {
+        commit_table(&[fallback_efail as *const () as usize; EXPORT_COUNT]);
+        log_line(
+            LogLevel::Error,
+            "libHttpClient.GDK.orig.dll missing or invalid in all candidate paths; routing all 129 exports to E_FAIL",
+        );
     }
 
-    commit_table(&[fallback_efail as *const () as usize; EXPORT_COUNT]);
+    if logger_ready {
+        spawn_game_probe_once();
+    }
+}
+
+fn spawn_game_probe_once() {
+    PROBE_ONCE.call_once(|| {
+        if let Err(err) = std::thread::Builder::new()
+            .name("gta6-radio-probe".to_owned())
+            .spawn(run_game_probe_worker)
+        {
+            log_line(
+                LogLevel::Warn,
+                &format!("failed to spawn read-only game probe worker: {err}"),
+            );
+        }
+    });
+}
+
+fn format_station_info_line(st: &StationInfo) -> String {
+    format!(
+        "station idx={} ptr=0x{:016x} settings=0x{:016x} hash=0x{:08x} flags=0x{:08x} wheel_order={} hidden={} ondemand={} protect=0x{:x} hex64={}",
+        st.idx,
+        st.station_ptr,
+        st.settings_ptr,
+        st.name_hash,
+        st.flags,
+        st.wheel_order,
+        st.hidden,
+        st.ondemand,
+        st.protect,
+        st.hex64
+    )
+}
+
+fn diff_u32_snapshots(prev: &[(usize, u32)], curr: &[(usize, u32)]) -> Vec<(usize, u32, u32)> {
+    let mut diffs = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < prev.len() && j < curr.len() {
+        let (off_a, val_a) = prev[i];
+        let (off_b, val_b) = curr[j];
+        if off_a == off_b {
+            if val_a != val_b {
+                diffs.push((off_a, val_a, val_b));
+            }
+            i += 1;
+            j += 1;
+        } else if off_a < off_b {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    diffs
+}
+
+fn format_mgr_diff_summary(diffs: &[(usize, u32, u32)]) -> String {
+    const MAX_PER_LINE: usize = 16;
+    let shown = diffs.len().min(MAX_PER_LINE);
+    let mut parts = Vec::with_capacity(shown);
+    for &(off, old, new) in &diffs[..shown] {
+        parts.push(format!("(0x{off:03x}, 0x{old:08x}, 0x{new:08x})"));
+    }
+    let mut out = parts.join(", ");
+    if diffs.len() > MAX_PER_LINE {
+        out.push_str(&format!(" (+{} more)", diffs.len() - MAX_PER_LINE));
+    }
+    out
+}
+
+fn run_game_probe_worker() {
+    let mut found_module = None;
+    for attempt in 0..30 {
+        if let Some(module) = find_game_module() {
+            found_module = Some(module);
+            break;
+        }
+        if attempt + 1 < 30 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    let Some(module) = found_module else {
+        log_line(
+            LogLevel::Warn,
+            "game module not found after 30 polls (15s); exiting read-only probe",
+        );
+        return;
+    };
     log_line(
-        LogLevel::Error,
-        "libHttpClient.GDK.orig.dll missing or invalid in all candidate paths; routing all 129 exports to E_FAIL",
+        LogLevel::Info,
+        &format!(
+            "located game module: base=0x{:016x} image_size=0x{:x} sections={}",
+            module.base,
+            module.image_size,
+            module.sections.len()
+        ),
     );
+
+    let resolved = match StationTableHook::probe_module(&module) {
+        HookStatus::Active(resolved) => {
+            log_line(
+                LogLevel::Info,
+                &format!(
+                    "sigscan active: init=0x{:x} mgr_init=0x{:x} submix_init=0x{:x} mgr_ptr_rva=0x{:x} submix_reg_rva=0x{:x} mixer_ptr_rva=0x{:x}",
+                    resolved.radio_init_class_rva,
+                    resolved.radio_mgr_init_rva,
+                    resolved.radio_submix_init_rva,
+                    resolved.radio_mgr_ptr_rva,
+                    resolved.submix_reg_rva,
+                    resolved.mixer_device_ptr_rva
+                ),
+            );
+            resolved
+        }
+        HookStatus::Passthrough(reason) => {
+            log_line(LogLevel::Warn, &format!("game-hooks passthrough: {reason}"));
+            return;
+        }
+    };
+
+    let mut first_snapshot = None;
+    for tick in 0..120 {
+        if let Some(snap) = StationTableHook::snapshot_stations(&resolved) {
+            if snap.num_stations > 0 {
+                first_snapshot = Some(snap);
+                break;
+            }
+        }
+        if tick + 1 < 120 {
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+    }
+    let Some(snap) = first_snapshot else {
+        log_line(
+            LogLevel::Warn,
+            "timed out waiting for non-empty radio station table (120s)",
+        );
+        return;
+    };
+
+    log_line(
+        LogLevel::Info,
+        &format!(
+            "station snapshot: mgr=0x{:016x} num_stations={} num_visible={}",
+            snap.mgr_ptr, snap.num_stations, snap.num_visible
+        ),
+    );
+    for station in &snap.stations {
+        log_line(LogLevel::Info, &format_station_info_line(station));
+    }
+
+    if let Some(submix) = StationTableHook::snapshot_submix_indices(&resolved) {
+        log_line(
+            LogLevel::Info,
+            &format!(
+                "submix snapshot: registry=0x{:016x} mixer_ptr=0x{:016x}",
+                submix.registry_addr, submix.mixer_ptr
+            ),
+        );
+        for slot in &submix.slots {
+            log_line(
+                LogLevel::Info,
+                &format!(
+                    "submix slot={} RadioDjSc={} RadioDSP={} Radio_M={} Radio_S={}",
+                    slot.slot, slot.radio_dj_sc, slot.radio_dsp, slot.radio_m, slot.radio_s
+                ),
+            );
+        }
+    } else {
+        log_line(LogLevel::Warn, "submix registry unreadable");
+    }
+
+    let mut prev = StationTableHook::snapshot_mgr_header_u32s(snap.mgr_ptr);
+    let mut diff_logs = 0usize;
+    for _ in 0..90 {
+        std::thread::sleep(Duration::from_millis(1000));
+        let curr = StationTableHook::snapshot_mgr_header_u32s(snap.mgr_ptr);
+        let diffs = diff_u32_snapshots(&prev, &curr);
+        if !diffs.is_empty() {
+            diff_logs += 1;
+            log_line(
+                LogLevel::Info,
+                &format!("mgr diff #{diff_logs}: {}", format_mgr_diff_summary(&diffs)),
+            );
+            if diff_logs >= 25 {
+                break;
+            }
+        }
+        prev = curr;
+    }
+    log_line(LogLevel::Info, "read-only game probe finished");
 }
 
 fn has_valid_pe64_header(path: &Path) -> bool {
@@ -532,5 +732,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_diff_u32_snapshots_and_probe_formatting() {
+        let prev = vec![(0x00, 1), (0x04, 0xAAAA), (0x08, 3), (0x10, 9)];
+        let curr = vec![(0x00, 1), (0x04, 0xBBBB), (0x0C, 7), (0x10, 10)];
+        let diffs = diff_u32_snapshots(&prev, &curr);
+        assert_eq!(diffs, vec![(0x04, 0xAAAA, 0xBBBB), (0x10, 9, 10)]);
+
+        let summary = format_mgr_diff_summary(&diffs);
+        assert!(summary.contains("0x004"));
+        assert!(summary.contains("0x0000aaaa"));
+        assert!(summary.contains("0x0000bbbb"));
+        assert!(summary.contains("0x010"));
+
+        let st = game_hooks::stations::StationInfo {
+            idx: 2,
+            station_ptr: 0x1000,
+            settings_ptr: 0x2000,
+            name_hash: 0x1234_ABCD,
+            flags: 0x0000_0014,
+            wheel_order: 5,
+            hidden: true,
+            ondemand: true,
+            protect: 0x04,
+            hex64: "001122".to_owned(),
+        };
+        let line = format_station_info_line(&st);
+        assert!(line.contains("idx=2"));
+        assert!(line.contains("hash=0x1234abcd"));
+        assert!(line.contains("flags=0x00000014"));
+        assert!(line.contains("wheel_order=5"));
+        assert!(line.contains("hidden=true"));
+        assert!(line.contains("ondemand=true"));
+        assert!(line.contains("protect=0x4"));
+        assert!(line.contains("hex64=001122"));
     }
 }
