@@ -3,11 +3,13 @@
 use input_mapper::RadioAction;
 
 use crate::audio_hook::HookError;
-use crate::sigscan::{find_unique_in_spans, module_from_memory, text_readable_spans, Signature};
+use crate::sigscan::{
+    find_unique_in_spans, is_readable_range, module_from_memory, text_readable_spans, Signature,
+};
 use crate::stations::StationTableHook;
 
 const MIN_VALID_PTR: usize = 0x1_0000;
-const DEFAULT_ADVANCE_SECS: f64 = 300.0;
+const DEFAULT_NEXT_TRACK_DELTA_SECS: f64 = 300.0;
 const MIN_ADVANCE_SECS: f64 = 1.0;
 const MAX_ADVANCE_SECS: f64 = 600.0;
 
@@ -142,7 +144,7 @@ pub fn compute_next_track_delta_secs(duration_secs: f64, position_secs: f64) -> 
     {
         (duration_secs - position_secs + 1.0).clamp(MIN_ADVANCE_SECS, MAX_ADVANCE_SECS)
     } else {
-        DEFAULT_ADVANCE_SECS
+        DEFAULT_NEXT_TRACK_DELTA_SECS
     }
 }
 
@@ -208,7 +210,15 @@ impl StockSkipController {
     }
 
     /// Constructs a controller directly from resolved `extern "C"` function pointers.
-    pub fn from_raw_fns(
+    ///
+    /// # Safety
+    ///
+    /// Callers must pass valid, executable function pointers whose signatures and calling
+    /// convention match the RAGE x64 C ABI (`audRadioStation::AddTimeOffset`,
+    /// `audRadioStation::SeekToTrackTime`, `audRadioStation::GetCurrentTrack`,
+    /// `audRadioTrack::GetDuration`, and `audRadioTrack::GetPosition`) and remain valid for the
+    /// lifetime of the returned [`StockSkipController`].
+    pub unsafe fn from_raw_fns(
         add_time_offset: RadioAddTimeOffsetFn,
         seek_track_time: RadioSeekTrackTimeFn,
         get_current_track: RadioGetCurrentTrackFn,
@@ -250,7 +260,8 @@ impl StockSkipController {
             },
             StockStationKind::Custom(_) => SkipOutcome::Unhandled,
             StockStationKind::Music => {
-                let Some(station_addr) = active_station_ptr.filter(|&ptr| ptr >= MIN_VALID_PTR)
+                let Some(station_addr) = active_station_ptr
+                    .filter(|&ptr| ptr >= MIN_VALID_PTR && is_readable_range(ptr, 8))
                 else {
                     return SkipOutcome::Unhandled;
                 };
@@ -258,15 +269,19 @@ impl StockSkipController {
 
                 match action {
                     RadioAction::NextTrack => {
-                        // SAFETY: `station` was validated as a live `audRadioStation*` (`>= 0x10000`).
+                        // SAFETY: `station` passed `is_readable_range(station_addr, 8)` and `>= 0x10000`.
                         let track = unsafe { (self.get_current_track)(station) };
-                        let delta = if (track as usize) >= MIN_VALID_PTR {
-                            // SAFETY: `track` is a non-null `audRadioTrack*` returned by `GetCurrentTrack`.
+                        let track_addr = track as usize;
+                        let delta = if !track.is_null()
+                            && track_addr >= MIN_VALID_PTR
+                            && is_readable_range(track_addr, 8)
+                        {
+                            // SAFETY: `track` is non-null and passed `is_readable_range(track_addr, 8)`.
                             let dur = unsafe { (self.track_get_duration)(track) };
                             let pos = unsafe { (self.track_get_position)(track) };
                             compute_next_track_delta_secs(dur, pos)
                         } else {
-                            DEFAULT_ADVANCE_SECS
+                            DEFAULT_NEXT_TRACK_DELTA_SECS
                         };
 
                         // SAFETY: `station` is valid; `AddTimeOffset` updates `m_TimeOffsetSeconds` if unfrozen.

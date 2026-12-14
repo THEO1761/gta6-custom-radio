@@ -1167,13 +1167,16 @@ mode = "sequential"
 
         let hud = HudMetadataHook::install(base, image_size).expect("install hud hook");
         hud.set_cjk_supported(true);
-        let stock_skip = StockSkipController::from_raw_fns(
-            mock_add,
-            mock_seek,
-            mock_get_track,
-            mock_dur,
-            mock_pos,
-        );
+        // SAFETY: All 5 mock callbacks are valid `extern "C"` functions matching the RAGE x64 ABI.
+        let stock_skip = unsafe {
+            StockSkipController::from_raw_fns(
+                mock_add,
+                mock_seek,
+                mock_get_track,
+                mock_dur,
+                mock_pos,
+            )
+        };
 
         let (mut ctrl, _consumers) = RuntimeController::new(&cfg_path);
         let mut watcher = ConfigWatcher::new(cfg_path.clone());

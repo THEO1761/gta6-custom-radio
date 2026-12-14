@@ -79,13 +79,16 @@ unsafe extern "C" fn mock_track_get_position(_track: *mut u8) -> f64 {
 }
 
 fn mock_controller() -> StockSkipController {
-    StockSkipController::from_raw_fns(
-        mock_add_time_offset,
-        mock_seek_track_time,
-        mock_get_current_track,
-        mock_track_get_duration,
-        mock_track_get_position,
-    )
+    // SAFETY: All 5 mock callbacks are valid `extern "C"` functions matching the RAGE x64 ABI.
+    unsafe {
+        StockSkipController::from_raw_fns(
+            mock_add_time_offset,
+            mock_seek_track_time,
+            mock_get_current_track,
+            mock_track_get_duration,
+            mock_track_get_position,
+        )
+    }
 }
 
 fn ref_joaat_lower(name: &str) -> u32 {
@@ -268,6 +271,52 @@ fn test_stock_music_next_invokes_native_and_prev_falls_back_cleanly() {
         ctrl.handle_action(kind, RadioAction::CycleMode, Some(station_ptr)),
         SkipOutcome::Unhandled
     );
+}
+
+#[test]
+fn test_unmapped_and_sentinel_pointers_fail_safely() {
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    reset_mocks();
+
+    let ctrl = mock_controller();
+
+    // Unmapped user address (0x2_0000) and kernel/sentinel address (usize::MAX) must be rejected
+    // before invoking any native callback.
+    for bad_station in [Some(0x2_0000), Some(usize::MAX)] {
+        assert_eq!(
+            ctrl.handle_action(StockStationKind::Music, RadioAction::NextTrack, bad_station),
+            SkipOutcome::Unhandled
+        );
+        assert_eq!(
+            ctrl.handle_action(StockStationKind::Music, RadioAction::PrevTrack, bad_station),
+            SkipOutcome::Unhandled
+        );
+    }
+    assert_eq!(ADD_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(SEEK_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(GET_TRACK_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(GET_DUR_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(GET_POS_CALLS.load(Ordering::SeqCst), 0);
+
+    // Valid station pointer whose GetCurrentTrack returns an unreadable/sentinel track pointer
+    // must fall back to 300.0 without calling GetDuration or GetPosition.
+    let mut dummy_station = [0u8; 64];
+    let station_ptr = dummy_station.as_mut_ptr() as usize;
+    for bad_track in [0x2_0000usize, usize::MAX] {
+        MOCK_TRACK_PTR.store(bad_track, Ordering::SeqCst);
+        let outcome = ctrl.handle_action(
+            StockStationKind::Music,
+            RadioAction::NextTrack,
+            Some(station_ptr),
+        );
+        assert_eq!(outcome, SkipOutcome::DispatchedNativeNext);
+        let delta = f64::from_bits(LAST_DELTA_BITS.load(Ordering::SeqCst));
+        assert!((delta - 300.0).abs() < 1e-6);
+    }
+    assert_eq!(GET_TRACK_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(GET_DUR_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(GET_POS_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(ADD_CALLS.load(Ordering::SeqCst), 2);
 }
 
 #[test]
