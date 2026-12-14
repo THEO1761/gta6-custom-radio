@@ -194,3 +194,26 @@ fn test_input_runner_spawn_and_stop() {
     runner.stop();
     assert!(!running.load(Ordering::Relaxed));
 }
+
+#[test]
+fn test_focus_policy_spawn_with_focus_works() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    use input_mapper::{FocusPolicy, InputRunner};
+
+    assert_eq!(FocusPolicy::default(), FocusPolicy::CurrentProcess);
+    assert_ne!(FocusPolicy::AlwaysFocused, FocusPolicy::CurrentProcess);
+
+    let bindings = InputBindings::from_config(&ControlsConfig::default());
+    let running = Arc::new(AtomicBool::new(true));
+    let (tx, _rx) = mpsc::channel();
+    let mut runner = InputRunner::spawn_with_focus(
+        bindings,
+        tx,
+        Arc::clone(&running),
+        FocusPolicy::AlwaysFocused,
+    );
+    runner.stop();
+    assert!(!running.load(Ordering::Relaxed));
+}

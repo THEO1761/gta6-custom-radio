@@ -130,6 +130,14 @@ fn poll_pressed_vks(tracked_vks: &[u16], out: &mut Vec<u16>) {
     }
 }
 
+/// Controls whether keyboard polling is gated on the current process owning the foreground window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusPolicy {
+    #[default]
+    CurrentProcess,
+    AlwaysFocused,
+}
+
 /// Background polling runner that feeds detected `RadioAction`s into an `mpsc::Sender`.
 pub struct InputRunner {
     running: Arc<AtomicBool>,
@@ -137,11 +145,22 @@ pub struct InputRunner {
 }
 
 impl InputRunner {
-    /// Spawns a lightweight ~100 Hz input polling thread until `running` becomes `false`.
+    /// Spawns a lightweight ~100 Hz input polling thread until `running` becomes `false`,
+    /// gating non-media keyboard shortcuts on current-process foreground focus.
     pub fn spawn(
         bindings: InputBindings,
         tx: Sender<RadioAction>,
         running: Arc<AtomicBool>,
+    ) -> Self {
+        Self::spawn_with_focus(bindings, tx, running, FocusPolicy::CurrentProcess)
+    }
+
+    /// Spawns a lightweight ~100 Hz input polling thread with an explicit [`FocusPolicy`].
+    pub fn spawn_with_focus(
+        bindings: InputBindings,
+        tx: Sender<RadioAction>,
+        running: Arc<AtomicBool>,
+        focus_policy: FocusPolicy,
     ) -> Self {
         let thread_running = Arc::clone(&running);
         let tracked_vks = bindings.tracked_vks();
@@ -156,7 +175,10 @@ impl InputRunner {
 
                 while thread_running.load(Ordering::Relaxed) {
                     let pad_mask = xinput.poll_pad_mask();
-                    let focused = is_current_process_focused();
+                    let focused = match focus_policy {
+                        FocusPolicy::AlwaysFocused => true,
+                        FocusPolicy::CurrentProcess => is_current_process_focused(),
+                    };
                     poll_pressed_vks(&tracked_vks, &mut pressed_vks);
                     let now_ms = start.elapsed().as_millis() as u64;
 

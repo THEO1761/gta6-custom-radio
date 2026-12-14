@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use input_mapper::{InputBindings, InputRunner};
+use input_mapper::{FocusPolicy, InputBindings, InputRunner};
 use radio_core::config::ControlsConfig;
 
 fn main() {
@@ -13,12 +13,17 @@ fn main() {
     let running = Arc::new(AtomicBool::new(true));
     let (tx, rx) = mpsc::channel();
 
-    println!("input_tester active (default ControlsConfig).");
+    println!("input_tester active (default ControlsConfig, focus_policy: AlwaysFocused).");
     println!("Gamepad: LB+DpadRight/Left/Down/Up, LB+RB+DpadRight/Left, LB+View");
-    println!("Keyboard (focused): Ctrl+]/[/\\, Ctrl+Shift+L/R/M, Ctrl+Alt+]/[, Media keys");
+    println!("Keyboard (AlwaysFocused): Ctrl+]/[/\\, Ctrl+Shift+L/R/M, Ctrl+Alt+]/[, Media keys");
     println!("Press Ctrl+C to exit.");
 
-    let mut runner = InputRunner::spawn(bindings, tx, Arc::clone(&running));
+    let mut runner = InputRunner::spawn_with_focus(
+        bindings,
+        tx,
+        Arc::clone(&running),
+        FocusPolicy::AlwaysFocused,
+    );
     let start = Instant::now();
 
     while running.load(Ordering::Relaxed) {

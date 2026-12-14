@@ -4,6 +4,6 @@ pub mod backends;
 pub mod bindings;
 pub mod state_machine;
 
-pub use backends::InputRunner;
+pub use backends::{FocusPolicy, InputRunner};
 pub use bindings::{pad_bits, InputBindings, KeyBinding, PadBinding, RadioAction};
 pub use state_machine::{ChordDetector, GameInputSuppressor, DEBOUNCE_MS};
