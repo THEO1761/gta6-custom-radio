@@ -35,17 +35,18 @@ struct SharedState {
     acknowledged_gen: AtomicU64,
     discard_until: AtomicU64,
     consumer_popped: AtomicU64,
-    track_ended: AtomicBool,
-    eof_gen: AtomicU64,
-    eof_sample: AtomicU64,
     shutdown: AtomicBool,
-    last_error: Mutex<Option<String>>,
     cmd_state: Mutex<CommandSlot>,
     cmd_cv: Condvar,
 }
 
 struct CommandSlot {
+    shutdown: bool,
     pending: Option<(u64, Option<PathBuf>)>,
+    last_error: Option<String>,
+    track_ended: bool,
+    eof_gen: u64,
+    eof_sample: u64,
 }
 
 /// Lock-free, allocation-free consumer handle read by the real-time audio callback thread.
@@ -249,12 +250,15 @@ impl AudioPipeline {
             acknowledged_gen: AtomicU64::new(0),
             discard_until: AtomicU64::new(0),
             consumer_popped: AtomicU64::new(0),
-            track_ended: AtomicBool::new(false),
-            eof_gen: AtomicU64::new(0),
-            eof_sample: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
-            last_error: Mutex::new(None),
-            cmd_state: Mutex::new(CommandSlot { pending: None }),
+            cmd_state: Mutex::new(CommandSlot {
+                shutdown: false,
+                pending: None,
+                last_error: None,
+                track_ended: false,
+                eof_gen: 0,
+                eof_sample: 0,
+            }),
             cmd_cv: Condvar::new(),
         });
 
@@ -291,17 +295,21 @@ impl AudioPipeline {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let new_gen = self.shared.current_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.shared.eof_gen.store(0, Ordering::Release);
-        self.shared.track_ended.store(false, Ordering::Release);
-        if let Ok(mut err) = self.shared.last_error.lock() {
-            *err = None;
-        }
+        cmd.eof_gen = 0;
+        cmd.eof_sample = 0;
+        cmd.track_ended = false;
+        cmd.last_error = None;
         cmd.pending = Some((new_gen, path));
         self.shared.cmd_cv.notify_all();
     }
 
     /// Pauses or resumes audio output with a smooth `20 ms` linear micro-fade.
     pub fn set_paused(&self, paused: bool) {
+        let _cmd = self
+            .shared
+            .cmd_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.shared.paused.store(paused, Ordering::Release);
         self.shared.cmd_cv.notify_all();
     }
@@ -320,21 +328,22 @@ impl AudioPipeline {
 
     /// Returns `true` once when the current track finishes naturally or fails to decode.
     pub fn take_track_ended(&self) -> bool {
-        if self.shared.track_ended.swap(false, Ordering::AcqRel) {
+        let mut cmd = self
+            .shared
+            .cmd_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cmd.track_ended {
+            cmd.track_ended = false;
             return true;
         }
-        let eof_gen = self.shared.eof_gen.load(Ordering::Acquire);
-        if eof_gen != 0 && eof_gen == self.shared.current_gen.load(Ordering::Acquire) {
-            let target = self.shared.eof_sample.load(Ordering::Acquire);
-            if self.shared.consumer_popped.load(Ordering::Acquire) >= target
-                && self
-                    .shared
-                    .eof_gen
-                    .compare_exchange(eof_gen, 0, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                return true;
-            }
+        let cur_gen = self.shared.current_gen.load(Ordering::Acquire);
+        if cmd.eof_gen != 0
+            && cmd.eof_gen == cur_gen
+            && self.shared.consumer_popped.load(Ordering::Acquire) >= cmd.eof_sample
+        {
+            cmd.eof_gen = 0;
+            return true;
         }
         false
     }
@@ -342,17 +351,26 @@ impl AudioPipeline {
     /// Returns the most recent decode error message, if any.
     pub fn last_decode_error(&self) -> Option<String> {
         self.shared
-            .last_error
+            .cmd_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .last_error
             .clone()
     }
 }
 
 impl Drop for AudioPipeline {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
-        self.shared.cmd_cv.notify_all();
+        {
+            let mut cmd = self
+                .shared
+                .cmd_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cmd.shutdown = true;
+            self.shared.shutdown.store(true, Ordering::Release);
+            self.shared.cmd_cv.notify_all();
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -366,10 +384,10 @@ fn decoder_thread_main(shared: Arc<SharedState>, mut tx: Producer<i16>) {
     loop {
         let next_cmd = {
             let mut guard = shared.cmd_state.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.pending.is_none() && !shared.shutdown.load(Ordering::Acquire) {
+            while guard.pending.is_none() && !guard.shutdown {
                 guard = shared.cmd_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
-            if shared.shutdown.load(Ordering::Acquire) {
+            if guard.shutdown {
                 return;
             }
             guard.pending.take()
@@ -394,11 +412,10 @@ fn decoder_thread_main(shared: Arc<SharedState>, mut tx: Producer<i16>) {
                 &mut total_pushed,
                 &mut resampler,
             ) {
-                if shared.current_gen.load(Ordering::Acquire) == gen {
-                    if let Ok(mut guard) = shared.last_error.lock() {
-                        *guard = Some(err);
-                    }
-                    shared.track_ended.store(true, Ordering::Release);
+                let mut guard = shared.cmd_state.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.shutdown && shared.current_gen.load(Ordering::Acquire) == gen {
+                    guard.last_error = Some(err);
+                    guard.track_ended = true;
                 }
             }
         }
@@ -695,9 +712,10 @@ fn decode_single_track(
         }
     }
 
-    if shared.current_gen.load(Ordering::Acquire) == gen {
-        shared.eof_sample.store(*total_pushed, Ordering::Release);
-        shared.eof_gen.store(gen, Ordering::Release);
+    let mut guard = shared.cmd_state.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.shutdown && shared.current_gen.load(Ordering::Acquire) == gen {
+        guard.eof_sample = *total_pushed;
+        guard.eof_gen = gen;
     }
 
     Ok(())
@@ -858,9 +876,7 @@ fn push_samples_blocking(
         }
 
         let guard = shared.cmd_state.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.shutdown.load(Ordering::Acquire)
-            || shared.current_gen.load(Ordering::Acquire) != gen
-        {
+        if guard.shutdown || shared.current_gen.load(Ordering::Acquire) != gen {
             return false;
         }
         let _ = shared

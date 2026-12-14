@@ -477,3 +477,77 @@ fn test_track_skip_fades_out_and_switches_promptly() {
         "expected track B full amplitude promptly after skip fade-out"
     );
 }
+
+#[test]
+fn test_rapid_spawn_drop_while_idle_no_deadlock() {
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        for i in 0..100 {
+            let (pipeline, _consumer) = AudioPipeline::spawn();
+            if i % 3 == 1 {
+                pipeline.set_paused(true);
+            } else if i % 3 == 2 {
+                pipeline.load_track(None);
+            }
+            drop(pipeline);
+        }
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("rapid AudioPipeline spawn/drop deadlocked (lost wakeup)");
+}
+
+#[test]
+fn test_truncated_wav_mid_stream_triggers_track_ended_and_recovers() {
+    let dir = TempDir::new("truncated_wav");
+    let truncated_wav = dir.join("truncated_mid_stream.wav");
+    let valid_wav = dir.join("valid_after_trunc.wav");
+
+    write_stereo_wav(&truncated_wav, 48_000, 24_000, 440.0, 0.8);
+    let mut raw = fs::read(&truncated_wav).expect("read generated wav");
+    // Keep the RIFF/WAVE header claiming 24,000 frames, but truncate mid-stream (odd byte boundary).
+    raw.truncate(44 + 4_001);
+    fs::write(&truncated_wav, &raw).expect("write truncated wav");
+
+    write_stereo_wav(&valid_wav, 48_000, 24_000, 440.0, 0.75);
+
+    let (pipeline, mut consumer) = AudioPipeline::spawn();
+    pipeline.load_track(Some(truncated_wav));
+
+    let mut total_read = 0usize;
+    let mut chunk = vec![0i16; 512];
+    let start = Instant::now();
+    let mut ended = false;
+    while start.elapsed() < Duration::from_secs(3) {
+        let n = consumer.read_pcm_i16_stereo(&mut chunk);
+        total_read += n;
+        if pipeline.take_track_ended() {
+            ended = true;
+            break;
+        }
+        if n == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    assert!(ended, "truncated mid-stream WAV must trigger track_ended");
+    assert!(
+        !pipeline.take_track_ended(),
+        "take_track_ended must clear after returning true once"
+    );
+    assert!(
+        total_read > 0,
+        "expected valid prefix frames before truncation to decode"
+    );
+
+    // Loading a subsequent valid WAV must recover cleanly.
+    pipeline.load_track(Some(valid_wav));
+    let recovered = read_exact_frames_with_timeout(&mut consumer, 2_400, Duration::from_secs(3));
+    assert!(
+        window_peak_abs(&recovered, 1_000, 2_400) > 15_000,
+        "expected playback recovery after truncated WAV"
+    );
+    assert_eq!(pipeline.last_decode_error(), None);
+}
