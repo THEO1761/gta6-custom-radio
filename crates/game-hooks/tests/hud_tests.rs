@@ -14,6 +14,7 @@ use game_hooks::hud_hook::{
     monotonic_now_ms, sanitize_for_locale, HudMetadataHook, BANNER_DURATION_MS,
     CUSTOM_ARTIST_HASHES, CUSTOM_TITLE_HASHES, RELOAD_BANNER_TAG, SIG_CALL_GET_TRACK_ARTIST_HASH,
     SIG_CALL_GET_TRACK_TITLE_HASH, SIG_CTEXT_GET_BY_HASH, SIG_LOCALISED_STRING_GET,
+    SIG_LOCALISED_STRING_RESOLVE,
 };
 use game_hooks::sigscan::{count_matches, parse_pe64_sections, scan_bytes};
 use radio_core::config::{PlaybackMode, StationConfig};
@@ -169,6 +170,18 @@ fn test_localised_string_get_signature_unique_in_local_binary() {
     let rva = text.virtual_address as u64 + off as u64;
     assert_eq!(rva, 0x0150_47C0);
     assert_eq!(SIG_LOCALISED_STRING_GET.known_rva_v1021 as u64, 0x0150_47C0);
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_LOCALISED_STRING_RESOLVE),
+        1,
+        "SIG_LOCALISED_STRING_RESOLVE must match exactly once in .text"
+    );
+    let resolve_off =
+        scan_bytes(&text_bytes, &SIG_LOCALISED_STRING_RESOLVE).expect("resolve sig missing");
+    assert_eq!(
+        text.virtual_address as u64 + resolve_off as u64,
+        0x00C3_F3E0
+    );
 
     assert_eq!(
         count_matches(&text_bytes, &SIG_CTEXT_GET_BY_HASH),
@@ -833,11 +846,14 @@ fn test_minhook_detour_ctext_and_track_title_artist_hashes() {
     assert_ne!(base, 0);
 
     let loc_rva = 0x1100usize;
-    let ctext_rva = 0x1300usize;
+    let resolve_rva = 0x1200usize;
+    let ctext_rva = 0x1400usize;
     let title_call_rva = 0x1500usize;
     let artist_call_rva = 0x1600usize;
     let title_fn_rva = 0x1800usize;
-    let artist_fn_rva = 0x1900usize;
+    let title_inner_rva = 0x18A0usize;
+    let artist_fn_rva = 0x1A00usize;
+    let artist_inner_rva = 0x1AA0usize;
 
     unsafe {
         let code = core::slice::from_raw_parts_mut(base as *mut u8, image_size);
@@ -856,6 +872,23 @@ fn test_minhook_detour_ctext_and_track_title_artist_hashes() {
         ];
         code[loc_rva + 0x21..loc_rva + 0x21 + loc_epilogue.len()].copy_from_slice(&loc_epilogue);
         code[loc_rva + 0x36..loc_rva + 0x36 + loc_epilogue.len()].copy_from_slice(&loc_epilogue);
+
+        // 1b. SIG_LOCALISED_STRING_RESOLVE at resolve_rva: calls helper returning al=1 -> jumps to +0x11E epilogue
+        code[resolve_rva..resolve_rva + SIG_LOCALISED_STRING_RESOLVE.bytes.len()]
+            .copy_from_slice(SIG_LOCALISED_STRING_RESOLVE.bytes);
+        let resolve_helper = resolve_rva + 0x80;
+        let resolve_rel = (resolve_helper as isize) - ((resolve_rva + 0x19) as isize);
+        code[resolve_rva + 0x15..resolve_rva + 0x19]
+            .copy_from_slice(&(resolve_rel as i32).to_le_bytes());
+        // helper: mov al, 1; ret (stock passthrough marks no change and jumps to +0x11E)
+        code[resolve_helper..resolve_helper + 3].copy_from_slice(&[0xB0, 0x01, 0xC3]);
+        // Epilogue at resolve_rva + 0x11E (target of `jne +0xFD` from +0x21):
+        // add rsp, 0x50; pop rbx; pop rbp; pop rdi; pop rsi; pop r14; ret
+        let resolve_ret = [
+            0x48, 0x83, 0xC4, 0x50, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5E, 0xC3,
+        ];
+        code[resolve_rva + 0x11E..resolve_rva + 0x11E + resolve_ret.len()]
+            .copy_from_slice(&resolve_ret);
 
         // 2. SIG_CTEXT_GET_BY_HASH at ctext_rva: calls helper returning 0 -> returns NULL for stock hashes
         code[ctext_rva..ctext_rva + SIG_CTEXT_GET_BY_HASH.bytes.len()]
@@ -885,20 +918,40 @@ fn test_minhook_detour_ctext_and_track_title_artist_hashes() {
         code[artist_call_rva + 1..artist_call_rva + 5]
             .copy_from_slice(&(artist_rel as i32).to_le_bytes());
 
-        // Synthetic target functions for GetRadioTrackTitleHash / GetRadioTrackArtistHash:
-        // `mov eax, dword ptr [rcx]; nop*12; ret` (>= 16 bytes for MinHook trampoline).
+        // Synthetic outer functions (`title_fn_rva` / `artist_fn_rva`):
+        // `mov eax, dword ptr [rcx]; nop*12; ret`, plus `E8 rel32` at +0x86 pointing to inner functions!
         let stub_fn: [u8; 16] = [
             0x8B, 0x01, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
             0x90, 0xC3,
         ];
         code[title_fn_rva..title_fn_rva + stub_fn.len()].copy_from_slice(&stub_fn);
+        code[title_fn_rva + 0x86] = 0xE8;
+        let ti_rel = (title_inner_rva as isize) - ((title_fn_rva + 0x86 + 5) as isize);
+        code[title_fn_rva + 0x87..title_fn_rva + 0x8B]
+            .copy_from_slice(&(ti_rel as i32).to_le_bytes());
+
         code[artist_fn_rva..artist_fn_rva + stub_fn.len()].copy_from_slice(&stub_fn);
+        code[artist_fn_rva + 0x86] = 0xE8;
+        let ai_rel = (artist_inner_rva as isize) - ((artist_fn_rva + 0x86 + 5) as isize);
+        code[artist_fn_rva + 0x87..artist_fn_rva + 0x8B]
+            .copy_from_slice(&(ai_rel as i32).to_le_bytes());
+
+        // Synthetic inner functions (`fn(out: *mut u32, track: *const c_void)`):
+        // Writes stock non-zero hash `0xCAFE_BABE` into `*rcx`: `mov dword ptr [rcx], 0xCAFEBABE; nop*9; ret`
+        let inner_stub: [u8; 16] = [
+            0xC7, 0x01, 0xBE, 0xBA, 0xFE, 0xCA, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0xC3,
+        ];
+        code[title_inner_rva..title_inner_rva + inner_stub.len()].copy_from_slice(&inner_stub);
+        code[artist_inner_rva..artist_inner_rva + inner_stub.len()].copy_from_slice(&inner_stub);
     }
 
     let hook = HudMetadataHook::install(base, image_size)
-        .expect("HudMetadataHook::install with all 4 hooks should succeed");
+        .expect("HudMetadataHook::install with all 7 hooks should succeed");
+    assert!(hook.has_resolve_hook());
     assert!(hook.has_ctext_hook());
     assert!(hook.has_track_hash_hooks());
+    assert!(hook.has_inner_track_hash_hooks());
 
     hook.set_cjk_supported(true);
     hook.bind_slot_hashes(
@@ -913,65 +966,159 @@ fn test_minhook_detour_ctext_and_track_title_artist_hashes() {
     };
     let banner = Some((
         mode_banner_tag(PlaybackMode::Shuffle),
-        monotonic_now_ms() + 5_000,
+        monotonic_now_ms() + 80,
     ));
     hook.update_slot_display(0, "自定义电台 1", &meta, banner);
 
+    let resolve_fn: unsafe extern "C" fn(*mut u8, *const c_char) =
+        unsafe { core::mem::transmute(base + resolve_rva) };
     let ctext_fn: unsafe extern "C" fn(*mut u64, u32, u8) -> *const c_char =
         unsafe { core::mem::transmute(base + ctext_rva) };
     let title_hash_fn: unsafe extern "C" fn(*const c_void) -> u32 =
         unsafe { core::mem::transmute(base + title_fn_rva) };
     let artist_hash_fn: unsafe extern "C" fn(*const c_void) -> u32 =
         unsafe { core::mem::transmute(base + artist_fn_rva) };
+    let title_inner_fn: unsafe extern "C" fn(*mut u32, *const c_void) =
+        unsafe { core::mem::transmute(base + title_inner_rva) };
+    let artist_inner_fn: unsafe extern "C" fn(*mut u32, *const c_void) =
+        unsafe { core::mem::transmute(base + artist_inner_rva) };
 
     let mut dummy_slot_key: u64 = 0;
     let zero_handle: u32 = 0;
     let stock_handle: u32 = 0x1234_5678;
+    let custom_track_obj: u64 = 0x1111_2222;
+    let stock_track_obj: u64 = 0x3333_4444;
 
     unsafe {
-        // 1. CText_GetByHash resolves custom station name directly by station hash.
-        let st_ptr = ctext_fn(&mut dummy_slot_key, 0x8F99_89F8, 0);
-        assert!(!st_ptr.is_null());
-        assert_eq!(CStr::from_ptr(st_ptr).to_str().unwrap(), "自定义电台 1");
+        // 1. fwLocalisedString::Resolve populates `[this+0x10]` and sets `flags |= 4` (clears bit 1)
+        // for custom station hash `0x8F99_89F8` while leaving unbound stock hashes untouched!
+        let mut loc_station = SyntheticLocalisedString::new(core::ptr::null(), 0x8F99_89F8, 0x02);
+        resolve_fn(
+            (&mut loc_station as *mut SyntheticLocalisedString).cast(),
+            core::ptr::null(),
+        );
+        assert_eq!(loc_station.flags & 0x06, 0x04);
+        assert!(!loc_station.cached_utf8.is_null());
+        assert_eq!(
+            CStr::from_ptr(loc_station.cached_utf8).to_str().unwrap(),
+            "自定义电台 1"
+        );
 
-        // Unbound stock hash passes through to original CText_GetByHash (returns NULL in stub).
+        let mut loc_stock = SyntheticLocalisedString::new(core::ptr::null(), 0xDEAD_BEEF, 0x00);
+        resolve_fn(
+            (&mut loc_stock as *mut SyntheticLocalisedString).cast(),
+            core::ptr::null(),
+        );
+        assert!(loc_stock.cached_utf8.is_null());
+
+        // 2. Inner track hash hooks override ONLY `custom_track_obj` even though orig writes 0xCAFE_BABE!
+        hook.set_slot_track_ptr(0, Some((&custom_track_obj as *const u64) as usize));
+        let mut out_stock_title: u32 = 0;
+        let mut out_stock_artist: u32 = 0;
+        title_inner_fn(
+            &mut out_stock_title,
+            (&stock_track_obj as *const u64).cast(),
+        );
+        artist_inner_fn(
+            &mut out_stock_artist,
+            (&stock_track_obj as *const u64).cast(),
+        );
+        assert_eq!(out_stock_title, 0xCAFE_BABE);
+        assert_eq!(out_stock_artist, 0xCAFE_BABE);
+
+        let mut out_custom_title: u32 = 0;
+        let mut out_custom_artist: u32 = 0;
+        title_inner_fn(
+            &mut out_custom_title,
+            (&custom_track_obj as *const u64).cast(),
+        );
+        artist_inner_fn(
+            &mut out_custom_artist,
+            (&custom_track_obj as *const u64).cast(),
+        );
+        assert_eq!(out_custom_title & 0xFFFF_FF00, CUSTOM_TITLE_HASHES[0]);
+        // Active banner uses +0x100 family (`0xC057_12xx`)!
+        assert_eq!(
+            out_custom_artist & 0xFFFF_FF00,
+            CUSTOM_ARTIST_HASHES[0] + 0x100
+        );
+
+        // Resolving those sentinel hashes via fwLocalisedString::Resolve yields live title & artist+banner!
+        let mut loc_title =
+            SyntheticLocalisedString::new(core::ptr::null(), out_custom_title, 0x00);
+        let mut loc_artist =
+            SyntheticLocalisedString::new(core::ptr::null(), out_custom_artist, 0x00);
+        resolve_fn(
+            (&mut loc_title as *mut SyntheticLocalisedString).cast(),
+            core::ptr::null(),
+        );
+        resolve_fn(
+            (&mut loc_artist as *mut SyntheticLocalisedString).cast(),
+            core::ptr::null(),
+        );
+        assert_eq!(
+            CStr::from_ptr(loc_title.cached_utf8).to_str().unwrap(),
+            "晴天"
+        );
+        assert_eq!(
+            CStr::from_ptr(loc_artist.cached_utf8).to_str().unwrap(),
+            "[随机] 周杰伦"
+        );
+
+        // 3. Switching track rotates sentinel hash so UI hash caches invalidate immediately!
+        let meta2 = TrackMeta {
+            title: "七里香".to_owned(),
+            artist: "周杰伦".to_owned(),
+        };
+        hook.update_slot_display(0, "自定义电台 1", &meta2, None);
+        let mut out_next_title: u32 = 0;
+        let mut out_next_artist: u32 = 0;
+        title_inner_fn(
+            &mut out_next_title,
+            (&custom_track_obj as *const u64).cast(),
+        );
+        artist_inner_fn(
+            &mut out_next_artist,
+            (&custom_track_obj as *const u64).cast(),
+        );
+        assert_ne!(out_next_title, out_custom_title);
+        assert_ne!(out_next_artist, out_custom_artist);
+        assert_eq!(out_next_artist & 0xFFFF_FF00, CUSTOM_ARTIST_HASHES[0]);
+
+        // 4. Outer fallback + CText_GetByHash still work seamlessly.
+        let st_ptr = ctext_fn(&mut dummy_slot_key, 0x8F99_89F8, 0);
+        assert_eq!(CStr::from_ptr(st_ptr).to_str().unwrap(), "自定义电台 1");
         assert!(ctext_fn(&mut dummy_slot_key, 0xDEAD_BEEF, 0).is_null());
 
-        // 2. When not tuned to a custom slot, orig==0 stays 0.
         assert_eq!(title_hash_fn((&zero_handle as *const u32).cast()), 0);
-        assert_eq!(artist_hash_fn((&zero_handle as *const u32).cast()), 0);
-
-        // 3. When tuned to custom slot 0, orig==0 yields sentinel hashes, while stock non-zero passes through.
         hook.set_active_custom_slot(Some(0));
         assert_eq!(
             title_hash_fn((&stock_handle as *const u32).cast()),
             0x1234_5678
         );
+        let outer_title = title_hash_fn((&zero_handle as *const u32).cast());
+        let outer_artist = artist_hash_fn((&zero_handle as *const u32).cast());
+        assert_eq!(outer_title, out_next_title);
+        assert_eq!(outer_artist, out_next_artist);
         assert_eq!(
-            artist_hash_fn((&stock_handle as *const u32).cast()),
-            0x1234_5678
+            CStr::from_ptr(ctext_fn(&mut dummy_slot_key, outer_title, 0))
+                .to_str()
+                .unwrap(),
+            "七里香"
         );
-
-        let title_hash = title_hash_fn((&zero_handle as *const u32).cast());
-        let artist_hash = artist_hash_fn((&zero_handle as *const u32).cast());
-        assert_eq!(title_hash, CUSTOM_TITLE_HASHES[0]);
-        assert_eq!(artist_hash, CUSTOM_ARTIST_HASHES[0]);
-
-        // 4. Feeding those returned sentinel hashes back into CText_GetByHash yields live title & artist+banner!
-        let title_ptr = ctext_fn(&mut dummy_slot_key, title_hash, 0);
-        let artist_ptr = ctext_fn(&mut dummy_slot_key, artist_hash, 0);
-        assert!(!title_ptr.is_null());
-        assert!(!artist_ptr.is_null());
-        assert_eq!(CStr::from_ptr(title_ptr).to_str().unwrap(), "晴天");
         assert_eq!(
-            CStr::from_ptr(artist_ptr).to_str().unwrap(),
-            "[随机] 周杰伦"
+            CStr::from_ptr(ctext_fn(&mut dummy_slot_key, outer_artist, 0))
+                .to_str()
+                .unwrap(),
+            "周杰伦"
         );
     }
 
-    let (ctext_hits, track_hits) = hook.override_hit_counts();
-    assert_eq!(ctext_hits, 3);
-    assert_eq!(track_hits, 2);
+    let hits = hook.override_hit_counts();
+    assert_eq!(hits.resolve_hits, 3);
+    assert_eq!(hits.ctext_hits, 3);
+    assert_eq!(hits.track_inner_hits, 4);
+    assert_eq!(hits.track_outer_hits, 2);
 
     drop(hook);
     unsafe {

@@ -234,6 +234,22 @@ impl StockSkipController {
         }
     }
 
+    /// Safely queries the native `audRadioTrack*` currently playing on `station_ptr` (`None` if null/unreadable).
+    pub fn current_track_ptr(&self, station_ptr: usize) -> Option<usize> {
+        if station_ptr < 0x1_0000 || !is_readable_range(station_ptr, 8) {
+            return None;
+        }
+        // SAFETY: `station_ptr` was checked readable (`>= 8` bytes) and `self.get_current_track`
+        // is the uniquely matched RAGE `audRadioStation::GetCurrentTrack` entry point.
+        let track = unsafe { (self.get_current_track)(station_ptr as *mut u8) };
+        let addr = track as usize;
+        if addr < 0x1_0000 {
+            None
+        } else {
+            Some(addr)
+        }
+    }
+
     /// Classifies `station_hash` as `Custom`, `Talk`, or `Music` using `custom_slots`.
     pub fn classify_station(
         &self,

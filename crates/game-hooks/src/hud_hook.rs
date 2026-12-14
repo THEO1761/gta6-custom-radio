@@ -1,6 +1,6 @@
-//! Lock-free native RAGE HUD metadata (`fwLocalisedString::GetString`, `CText_GetByHash`,
-//! `GetRadioTrackTitleHash`, `GetRadioTrackArtistHash`), locale fallback, mode flash,
-//! and bounded `256x256` cover cache hooks.
+//! Lock-free native RAGE HUD metadata (`fwLocalisedString::GetString`, `fwLocalisedString::Resolve`,
+//! `CText_GetByHash`, `GetRadioTrackTitleHash`, `GetRadioTrackArtistHash`, and inner `audRadioTrack`
+//! title/artist hash builders), locale fallback, mode flash, and bounded `256x256` cover cache hooks.
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
@@ -14,7 +14,9 @@ use radio_core::cover::CoverImage;
 use radio_core::metadata::TrackMeta;
 
 pub use crate::audio_hook::HookError;
-use crate::sigscan::{find_unique_in_spans, module_from_memory, text_readable_spans, Signature};
+use crate::sigscan::{
+    find_unique_in_spans, is_readable_range, module_from_memory, text_readable_spans, Signature,
+};
 
 const MAX_CUSTOM_SLOTS: usize = 2;
 const FIELD_BUF_BYTES: usize = 256;
@@ -22,14 +24,18 @@ const RING_SLOTS: usize = 32;
 const MAX_SLOT_COVER_BYTES: usize = 2 * 1024 * 1024;
 const NO_ACTIVE_SLOT: usize = usize::MAX;
 
+const LOCALISED_STRING_PTR_OFFSET: usize = 0x10;
 const LOCALISED_STRING_HASH_OFFSET: usize = 0x28;
 const LOCALISED_STRING_FLAGS_OFFSET: usize = 0x2F;
+const INNER_TRACK_HASH_CALL_OFFSET: usize = 0x86;
 
-/// Collision-free sentinel GXT2 hashes for custom slot track titles (`slot 0..2`).
-pub const CUSTOM_TITLE_HASHES: [u32; MAX_CUSTOM_SLOTS] = [0xC057_0011, 0xC057_0021];
+/// Collision-free base sentinel GXT2 hashes for custom slot track titles (`slot 0..2`).
+/// Low 8 bits rotate on each display update so RAGE UI label caches invalidate immediately.
+pub const CUSTOM_TITLE_HASHES: [u32; MAX_CUSTOM_SLOTS] = [0xC057_1000, 0xC057_2000];
 
-/// Collision-free sentinel GXT2 hashes for custom slot track artists (`slot 0..2`).
-pub const CUSTOM_ARTIST_HASHES: [u32; MAX_CUSTOM_SLOTS] = [0xC057_0012, 0xC057_0022];
+/// Collision-free base sentinel GXT2 hashes for custom slot track artists (`slot 0..2`).
+/// Plain artist uses `+0x000..+0x0FF`, active timed banner uses `+0x100..+0x1FF`.
+pub const CUSTOM_ARTIST_HASHES: [u32; MAX_CUSTOM_SLOTS] = [0xC057_1100, 0xC057_2100];
 
 /// Transient status banner tag displayed on configuration / playlist hot-reload.
 pub const RELOAD_BANNER_TAG: &str = "[已重载]";
@@ -48,8 +54,20 @@ pub const SIG_LOCALISED_STRING_GET: Signature = Signature {
     known_rva_v1021: 0x0150_47C0,
 };
 
+/// Verified clean-room `.text` signature for `fwLocalisedString::Resolve` (`0x00C3F3E0` in v1.0.2.1),
+/// called directly by the `fwLocalisedString` constructor (`0x037571BB`) for UI / radio bar labels.
+pub const SIG_LOCALISED_STRING_RESOLVE: Signature = Signature {
+    bytes: &[
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x89, 0xCE, 0x48, 0x8B,
+        0x49, 0x10, 0x48, 0x89, 0xD7, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x0F, 0x85, 0xFD,
+        0x00, 0x00, 0x00, 0x8B, 0x4E, 0x20,
+    ],
+    mask: b"xxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxx",
+    known_rva_v1021: 0x00C3_F3E0,
+};
+
 /// Verified clean-room `.text` signature for `CText_GetByHash` (`0x0375D280` in v1.0.2.1),
-/// the global RAGE GXT2 lookup used by the native horizontal radio bar.
+/// the global RAGE GXT2 lookup used alongside `fwLocalisedString::Resolve`.
 pub const SIG_CTEXT_GET_BY_HASH: Signature = Signature {
     bytes: &[
         0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x45, 0x31, 0xC9, 0x31, 0xF6, 0xE8, 0x00, 0x00,
@@ -85,8 +103,10 @@ pub const SIG_CALL_GET_TRACK_ARTIST_HASH: Signature = Signature {
 };
 
 type LocalisedStringGetFn = unsafe extern "C" fn(*mut u8, u8) -> *const c_char;
+type LocalisedStringResolveFn = unsafe extern "C" fn(*mut u8, *const c_char);
 type CTextGetByHashFn = unsafe extern "C" fn(*mut u64, u32, u8) -> *const c_char;
 type GetTrackHashFn = unsafe extern "C" fn(*const c_void) -> u32;
+type TrackHashInnerFn = unsafe extern "C" fn(*mut u32, *const c_void);
 
 /// Returns the transient HUD status tag for `mode`.
 pub fn mode_banner_tag(mode: PlaybackMode) -> &'static str {
@@ -321,6 +341,7 @@ impl SlotHashes {
 
 struct SlotRingBuffers {
     banner_expiry_ms: AtomicU64,
+    display_gen: AtomicU32,
     station: Utf8RingField,
     title: Utf8RingField,
     artist_plain: Utf8RingField,
@@ -332,6 +353,7 @@ impl SlotRingBuffers {
     const fn new() -> Self {
         Self {
             banner_expiry_ms: AtomicU64::new(0),
+            display_gen: AtomicU32::new(0),
             station: Utf8RingField::new(),
             title: Utf8RingField::new(),
             artist_plain: Utf8RingField::new(),
@@ -368,17 +390,33 @@ static HUD_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HUD_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HUD_DETOUR_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOCALISED_STRING_GET: AtomicUsize = AtomicUsize::new(0);
+static ORIG_LOCALISED_STRING_RESOLVE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CTEXT_GET_BY_HASH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_TRACK_TITLE_HASH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_TRACK_ARTIST_HASH: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TRACK_TITLE_HASH_INNER: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TRACK_ARTIST_HASH_INNER: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_CUSTOM_SLOT: AtomicUsize = AtomicUsize::new(NO_ACTIVE_SLOT);
+static SLOT_TRACK_PTRS: [AtomicUsize; MAX_CUSTOM_SLOTS] =
+    [AtomicUsize::new(0), AtomicUsize::new(0)];
+static RESOLVE_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 static CTEXT_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 static TRACK_HASH_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
+static TRACK_INNER_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 
 // Hot 32-byte L1 cache-line lookup table scanned on every text lookup.
 static SLOT_HASHES: [SlotHashes; MAX_CUSTOM_SLOTS] = [const { SlotHashes::new() }; 2];
 static SLOT_RINGS: [SlotRingBuffers; MAX_CUSTOM_SLOTS] = [const { SlotRingBuffers::new() }; 2];
 static WRITER_STATE: Mutex<WriterState> = Mutex::new(WriterState::new());
+
+/// Diagnostic hit counters across all HUD metadata override paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HudOverrideHits {
+    pub resolve_hits: u64,
+    pub ctext_hits: u64,
+    pub track_inner_hits: u64,
+    pub track_outer_hits: u64,
+}
 
 struct DetourInFlightGuard;
 
@@ -401,16 +439,19 @@ impl Drop for DetourInFlightGuard {
 #[derive(Debug)]
 pub struct HudMetadataHook {
     localised_target: usize,
+    resolve_target: Option<usize>,
     ctext_target: Option<usize>,
     title_hash_target: Option<usize>,
     artist_hash_target: Option<usize>,
+    title_inner_target: Option<usize>,
+    artist_inner_target: Option<usize>,
 }
 
 impl HudMetadataHook {
     /// Parses PE64 `.text` inside `[module_base, module_base + module_size)`, uniquely locates
-    /// `SIG_LOCALISED_STRING_GET` (required) plus `SIG_CTEXT_GET_BY_HASH`,
-    /// `SIG_CALL_GET_TRACK_TITLE_HASH`, and `SIG_CALL_GET_TRACK_ARTIST_HASH` (installed when
-    /// uniquely present), and installs lock-free `minhook` detours.
+    /// `SIG_LOCALISED_STRING_GET` (required) plus `SIG_LOCALISED_STRING_RESOLVE`,
+    /// `SIG_CTEXT_GET_BY_HASH`, `SIG_CALL_GET_TRACK_TITLE_HASH` (and inner `0x04C0BC70`), and
+    /// `SIG_CALL_GET_TRACK_ARTIST_HASH` (and inner `0x04C0BDA0`), installing lock-free `minhook` detours.
     pub fn install(module_base: usize, module_size: usize) -> Result<Self, HookError> {
         let module =
             module_from_memory(module_base, module_size).map_err(HookError::SignatureMismatch)?;
@@ -429,6 +470,15 @@ impl HudMetadataHook {
             ));
         };
 
+        let resolve_target = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_LOCALISED_STRING_RESOLVE,
+            "SIG_LOCALISED_STRING_RESOLVE",
+        )
+        .ok()
+        .and_then(|m| module.base.checked_add(m.rva as usize));
+
         let ctext_target = find_unique_in_spans(
             &spans,
             module.base,
@@ -438,25 +488,31 @@ impl HudMetadataHook {
         .ok()
         .and_then(|m| module.base.checked_add(m.rva as usize));
 
-        let title_hash_target = find_unique_in_spans(
+        let title_hash_rva = find_unique_in_spans(
             &spans,
             module.base,
             &SIG_CALL_GET_TRACK_TITLE_HASH,
             "SIG_CALL_GET_TRACK_TITLE_HASH",
         )
         .ok()
-        .and_then(|m| resolve_e8_call_target_rva(m.rva, m.bytes))
-        .and_then(|rva| module.base.checked_add(rva as usize));
+        .and_then(|m| resolve_e8_call_target_rva(m.rva, m.bytes));
+        let title_hash_target =
+            title_hash_rva.and_then(|rva| module.base.checked_add(rva as usize));
+        let title_inner_target =
+            title_hash_rva.and_then(|rva| resolve_inner_track_hash_target(module.base, rva));
 
-        let artist_hash_target = find_unique_in_spans(
+        let artist_hash_rva = find_unique_in_spans(
             &spans,
             module.base,
             &SIG_CALL_GET_TRACK_ARTIST_HASH,
             "SIG_CALL_GET_TRACK_ARTIST_HASH",
         )
         .ok()
-        .and_then(|m| resolve_e8_call_target_rva(m.rva, m.bytes))
-        .and_then(|rva| module.base.checked_add(rva as usize));
+        .and_then(|m| resolve_e8_call_target_rva(m.rva, m.bytes));
+        let artist_hash_target =
+            artist_hash_rva.and_then(|rva| module.base.checked_add(rva as usize));
+        let artist_inner_target =
+            artist_hash_rva.and_then(|rva| resolve_inner_track_hash_target(module.base, rva));
 
         if HUD_HOOK_INSTALLED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -488,47 +544,42 @@ impl HudMetadataHook {
 
         let mut installed_targets = vec![localised_target];
 
-        let mut installed_ctext = None;
-        if let Some(addr) = ctext_target {
-            if let Ok(orig) = unsafe {
-                MinHook::create_hook(
-                    addr as *mut c_void,
-                    detour_ctext_get_by_hash as *const () as *mut c_void,
-                )
-            } {
-                ORIG_CTEXT_GET_BY_HASH.store(orig as usize, Ordering::Release);
-                installed_targets.push(addr);
-                installed_ctext = Some(addr);
-            }
-        }
-
-        let mut installed_title = None;
-        if let Some(addr) = title_hash_target {
-            if let Ok(orig) = unsafe {
-                MinHook::create_hook(
-                    addr as *mut c_void,
-                    detour_get_track_title_hash as *const () as *mut c_void,
-                )
-            } {
-                ORIG_GET_TRACK_TITLE_HASH.store(orig as usize, Ordering::Release);
-                installed_targets.push(addr);
-                installed_title = Some(addr);
-            }
-        }
-
-        let mut installed_artist = None;
-        if let Some(addr) = artist_hash_target {
-            if let Ok(orig) = unsafe {
-                MinHook::create_hook(
-                    addr as *mut c_void,
-                    detour_get_track_artist_hash as *const () as *mut c_void,
-                )
-            } {
-                ORIG_GET_TRACK_ARTIST_HASH.store(orig as usize, Ordering::Release);
-                installed_targets.push(addr);
-                installed_artist = Some(addr);
-            }
-        }
+        let mut installed_resolve = try_create_optional_hook(
+            resolve_target,
+            detour_localised_string_resolve as *const () as *mut c_void,
+            &ORIG_LOCALISED_STRING_RESOLVE,
+            &mut installed_targets,
+        );
+        let mut installed_ctext = try_create_optional_hook(
+            ctext_target,
+            detour_ctext_get_by_hash as *const () as *mut c_void,
+            &ORIG_CTEXT_GET_BY_HASH,
+            &mut installed_targets,
+        );
+        let mut installed_title = try_create_optional_hook(
+            title_hash_target,
+            detour_get_track_title_hash as *const () as *mut c_void,
+            &ORIG_GET_TRACK_TITLE_HASH,
+            &mut installed_targets,
+        );
+        let mut installed_artist = try_create_optional_hook(
+            artist_hash_target,
+            detour_get_track_artist_hash as *const () as *mut c_void,
+            &ORIG_GET_TRACK_ARTIST_HASH,
+            &mut installed_targets,
+        );
+        let mut installed_title_inner = try_create_optional_hook(
+            title_inner_target,
+            detour_track_title_hash_inner as *const () as *mut c_void,
+            &ORIG_TRACK_TITLE_HASH_INNER,
+            &mut installed_targets,
+        );
+        let mut installed_artist_inner = try_create_optional_hook(
+            artist_inner_target,
+            detour_track_artist_hash_inner as *const () as *mut c_void,
+            &ORIG_TRACK_ARTIST_HASH_INNER,
+            &mut installed_targets,
+        );
 
         HUD_HOOK_ACTIVE.store(true, Ordering::Release);
 
@@ -538,40 +589,27 @@ impl HudMetadataHook {
                 "enable_hook(fwLocalisedString::GetString) failed: {err:?}"
             )));
         }
-        if let Some(addr) = installed_ctext {
-            if unsafe { MinHook::enable_hook(addr as *mut c_void) }.is_err() {
-                unsafe {
-                    let _ = MinHook::remove_hook(addr as *mut c_void);
-                }
-                ORIG_CTEXT_GET_BY_HASH.store(0, Ordering::Release);
-                installed_ctext = None;
-            }
-        }
-        if let Some(addr) = installed_title {
-            if unsafe { MinHook::enable_hook(addr as *mut c_void) }.is_err() {
-                unsafe {
-                    let _ = MinHook::remove_hook(addr as *mut c_void);
-                }
-                ORIG_GET_TRACK_TITLE_HASH.store(0, Ordering::Release);
-                installed_title = None;
-            }
-        }
-        if let Some(addr) = installed_artist {
-            if unsafe { MinHook::enable_hook(addr as *mut c_void) }.is_err() {
-                unsafe {
-                    let _ = MinHook::remove_hook(addr as *mut c_void);
-                }
-                ORIG_GET_TRACK_ARTIST_HASH.store(0, Ordering::Release);
-                installed_artist = None;
-            }
-        }
+        try_enable_optional_hook(&mut installed_resolve, &ORIG_LOCALISED_STRING_RESOLVE);
+        try_enable_optional_hook(&mut installed_ctext, &ORIG_CTEXT_GET_BY_HASH);
+        try_enable_optional_hook(&mut installed_title, &ORIG_GET_TRACK_TITLE_HASH);
+        try_enable_optional_hook(&mut installed_artist, &ORIG_GET_TRACK_ARTIST_HASH);
+        try_enable_optional_hook(&mut installed_title_inner, &ORIG_TRACK_TITLE_HASH_INNER);
+        try_enable_optional_hook(&mut installed_artist_inner, &ORIG_TRACK_ARTIST_HASH_INNER);
 
         Ok(Self {
             localised_target,
+            resolve_target: installed_resolve,
             ctext_target: installed_ctext,
             title_hash_target: installed_title,
             artist_hash_target: installed_artist,
+            title_inner_target: installed_title_inner,
+            artist_inner_target: installed_artist_inner,
         })
+    }
+
+    /// Returns whether `fwLocalisedString::Resolve` (`0x00C3F3E0`) detour is active.
+    pub fn has_resolve_hook(&self) -> bool {
+        self.resolve_target.is_some()
     }
 
     /// Returns whether the global `CText_GetByHash` (`0x0375D280`) detour is active.
@@ -584,6 +622,12 @@ impl HudMetadataHook {
         self.title_hash_target.is_some() && self.artist_hash_target.is_some()
     }
 
+    /// Returns whether both inner `audRadioTrack` title/artist hash builder detours (`0x04C0BC70` /
+    /// `0x04C0BDA0`) are active.
+    pub fn has_inner_track_hash_hooks(&self) -> bool {
+        self.title_inner_target.is_some() && self.artist_inner_target.is_some()
+    }
+
     /// Publishes which custom slot (`Some(0..2)`) is currently tuned on the player's radio,
     /// or `None` when tuned to a stock station / Radio OFF.
     pub fn set_active_custom_slot(&self, slot: Option<usize>) {
@@ -594,12 +638,22 @@ impl HudMetadataHook {
         ACTIVE_CUSTOM_SLOT.store(encoded, Ordering::Release);
     }
 
-    /// Returns diagnostic hit counters `(ctext_override_hits, track_hash_override_hits)`.
-    pub fn override_hit_counts(&self) -> (u64, u64) {
-        (
-            CTEXT_OVERRIDE_HITS.load(Ordering::Relaxed),
-            TRACK_HASH_OVERRIDE_HITS.load(Ordering::Relaxed),
-        )
+    /// Publishes the native `audRadioTrack*` currently playing on custom slot `0..2` so inner
+    /// track title/artist hash detours override that exact station even when it plays a stock track.
+    pub fn set_slot_track_ptr(&self, slot: usize, track_ptr: Option<usize>) {
+        if let Some(cell) = SLOT_TRACK_PTRS.get(slot) {
+            cell.store(track_ptr.unwrap_or(0), Ordering::Release);
+        }
+    }
+
+    /// Returns diagnostic hit counters across all HUD metadata override hooks.
+    pub fn override_hit_counts(&self) -> HudOverrideHits {
+        HudOverrideHits {
+            resolve_hits: RESOLVE_OVERRIDE_HITS.load(Ordering::Relaxed),
+            ctext_hits: CTEXT_OVERRIDE_HITS.load(Ordering::Relaxed),
+            track_inner_hits: TRACK_INNER_OVERRIDE_HITS.load(Ordering::Relaxed),
+            track_outer_hits: TRACK_HASH_OVERRIDE_HITS.load(Ordering::Relaxed),
+        }
     }
 
     /// Registers the GXT2 label hashes for custom slot `0..2`.
@@ -709,8 +763,11 @@ impl HudMetadataHook {
 
 impl Drop for HudMetadataHook {
     fn drop(&mut self) {
-        let mut targets = Vec::with_capacity(4);
+        let mut targets = Vec::with_capacity(7);
         targets.push(self.localised_target);
+        if let Some(addr) = self.resolve_target {
+            targets.push(addr);
+        }
         if let Some(addr) = self.ctext_target {
             targets.push(addr);
         }
@@ -720,8 +777,55 @@ impl Drop for HudMetadataHook {
         if let Some(addr) = self.artist_hash_target {
             targets.push(addr);
         }
+        if let Some(addr) = self.title_inner_target {
+            targets.push(addr);
+        }
+        if let Some(addr) = self.artist_inner_target {
+            targets.push(addr);
+        }
         teardown_hud_hooks(&targets);
     }
+}
+
+fn try_create_optional_hook(
+    target: Option<usize>,
+    detour: *mut c_void,
+    orig_slot: &AtomicUsize,
+    installed_targets: &mut Vec<usize>,
+) -> Option<usize> {
+    let addr = target?;
+    match unsafe { MinHook::create_hook(addr as *mut c_void, detour) } {
+        Ok(orig) => {
+            orig_slot.store(orig as usize, Ordering::Release);
+            installed_targets.push(addr);
+            Some(addr)
+        }
+        Err(_) => None,
+    }
+}
+
+fn try_enable_optional_hook(installed: &mut Option<usize>, orig_slot: &AtomicUsize) {
+    if let Some(addr) = *installed {
+        if unsafe { MinHook::enable_hook(addr as *mut c_void) }.is_err() {
+            unsafe {
+                let _ = MinHook::remove_hook(addr as *mut c_void);
+            }
+            orig_slot.store(0, Ordering::Release);
+            *installed = None;
+        }
+    }
+}
+
+fn resolve_inner_track_hash_target(module_base: usize, outer_rva: u32) -> Option<usize> {
+    let call_rva = outer_rva.checked_add(INNER_TRACK_HASH_CALL_OFFSET as u32)?;
+    let call_addr = module_base.checked_add(call_rva as usize)?;
+    if !is_readable_range(call_addr, 5) {
+        return None;
+    }
+    // SAFETY: `is_readable_range` verified 5 committed readable bytes at `call_addr`.
+    let call_bytes = unsafe { core::slice::from_raw_parts(call_addr as *const u8, 5) };
+    let inner_rva = resolve_e8_call_target_rva(call_rva, call_bytes)?;
+    module_base.checked_add(inner_rva as usize)
 }
 
 fn lock_writer_state() -> std::sync::MutexGuard<'static, WriterState> {
@@ -765,6 +869,7 @@ fn apply_slot_display(slot: usize, cached: &CachedSlotInput, cjk_supported: bool
         rings.banner_expiry_ms.store(expiry_ms, Ordering::Release);
     }
 
+    rings.display_gen.fetch_add(1, Ordering::Release);
     SLOT_HASHES[slot].ready.store(true, Ordering::Release);
 }
 
@@ -775,14 +880,18 @@ fn reset_hud_state() {
     guard.slots = [None, None];
     guard.covers = [None, None];
     ACTIVE_CUSTOM_SLOT.store(NO_ACTIVE_SLOT, Ordering::Release);
+    RESOLVE_OVERRIDE_HITS.store(0, Ordering::Release);
     CTEXT_OVERRIDE_HITS.store(0, Ordering::Release);
     TRACK_HASH_OVERRIDE_HITS.store(0, Ordering::Release);
+    TRACK_INNER_OVERRIDE_HITS.store(0, Ordering::Release);
     for idx in 0..MAX_CUSTOM_SLOTS {
+        SLOT_TRACK_PTRS[idx].store(0, Ordering::Release);
         SLOT_HASHES[idx].ready.store(false, Ordering::Release);
         SLOT_HASHES[idx].station.store(0, Ordering::Release);
         SLOT_HASHES[idx].title.store(0, Ordering::Release);
         SLOT_HASHES[idx].artist.store(0, Ordering::Release);
         SLOT_RINGS[idx].banner_expiry_ms.store(0, Ordering::Release);
+        SLOT_RINGS[idx].display_gen.store(0, Ordering::Release);
         SLOT_RINGS[idx].cover_gen.store(0, Ordering::Release);
     }
 }
@@ -816,11 +925,49 @@ fn teardown_hud_hooks(targets: &[usize]) {
             }
         }
         ORIG_LOCALISED_STRING_GET.store(0, Ordering::Release);
+        ORIG_LOCALISED_STRING_RESOLVE.store(0, Ordering::Release);
         ORIG_CTEXT_GET_BY_HASH.store(0, Ordering::Release);
         ORIG_GET_TRACK_TITLE_HASH.store(0, Ordering::Release);
         ORIG_GET_TRACK_ARTIST_HASH.store(0, Ordering::Release);
+        ORIG_TRACK_TITLE_HASH_INNER.store(0, Ordering::Release);
+        ORIG_TRACK_ARTIST_HASH_INNER.store(0, Ordering::Release);
         reset_hud_state();
         HUD_HOOK_INSTALLED.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+fn current_title_sentinel_hash(slot: usize) -> u32 {
+    let base = SLOT_HASHES[slot].title.load(Ordering::Acquire);
+    if base == 0 {
+        return 0;
+    }
+    if (base & 0xFFFF_FF00) == CUSTOM_TITLE_HASHES[slot] {
+        let gen = SLOT_RINGS[slot].display_gen.load(Ordering::Acquire) & 0xFF;
+        base | gen
+    } else {
+        base
+    }
+}
+
+#[inline]
+fn current_artist_sentinel_hash(slot: usize) -> u32 {
+    let base = SLOT_HASHES[slot].artist.load(Ordering::Acquire);
+    if base == 0 {
+        return 0;
+    }
+    if (base & 0xFFFF_FF00) == CUSTOM_ARTIST_HASHES[slot] {
+        let rings = &SLOT_RINGS[slot];
+        let gen = rings.display_gen.load(Ordering::Acquire) & 0xFF;
+        let expiry = rings.banner_expiry_ms.load(Ordering::Acquire);
+        let banner_active = expiry != 0 && monotonic_now_ms() <= expiry;
+        if banner_active {
+            (base + 0x100) | gen
+        } else {
+            base | gen
+        }
+    } else {
+        base
     }
 }
 
@@ -833,16 +980,43 @@ fn lookup_override_cstr(hash: u32) -> Option<*const c_char> {
         if hashes.station.load(Ordering::Acquire) == hash {
             return Some(SLOT_RINGS[slot].station.current_ptr());
         }
-        if hashes.title.load(Ordering::Acquire) == hash {
+        let bound_title = hashes.title.load(Ordering::Acquire);
+        if bound_title != 0
+            && (bound_title == hash
+                || ((bound_title & 0xFFFF_FF00) == CUSTOM_TITLE_HASHES[slot]
+                    && (hash & 0xFFFF_FF00) == CUSTOM_TITLE_HASHES[slot]))
+        {
             return Some(SLOT_RINGS[slot].title.current_ptr());
         }
-        if hashes.artist.load(Ordering::Acquire) == hash {
-            let rings = &SLOT_RINGS[slot];
-            let expiry = rings.banner_expiry_ms.load(Ordering::Acquire);
-            if expiry != 0 && monotonic_now_ms() <= expiry {
-                return Some(rings.artist_banner.current_ptr());
+        let bound_artist = hashes.artist.load(Ordering::Acquire);
+        if bound_artist != 0 {
+            let is_sentinel_family = (bound_artist & 0xFFFF_FF00) == CUSTOM_ARTIST_HASHES[slot];
+            let matches_artist = bound_artist == hash
+                || (is_sentinel_family
+                    && ((hash & 0xFFFF_FF00) == CUSTOM_ARTIST_HASHES[slot]
+                        || (hash & 0xFFFF_FF00) == (CUSTOM_ARTIST_HASHES[slot] + 0x100)));
+            if matches_artist {
+                let rings = &SLOT_RINGS[slot];
+                let expiry = rings.banner_expiry_ms.load(Ordering::Acquire);
+                if expiry != 0 && monotonic_now_ms() <= expiry {
+                    return Some(rings.artist_banner.current_ptr());
+                }
+                return Some(rings.artist_plain.current_ptr());
             }
-            return Some(rings.artist_plain.current_ptr());
+        }
+    }
+    None
+}
+
+#[inline]
+fn find_slot_by_track_ptr(track: *const c_void) -> Option<usize> {
+    let addr = track as usize;
+    if addr < 0x1_0000 {
+        return None;
+    }
+    for (slot, cell) in SLOT_TRACK_PTRS.iter().enumerate() {
+        if cell.load(Ordering::Acquire) == addr && SLOT_HASHES[slot].ready.load(Ordering::Acquire) {
+            return Some(slot);
         }
     }
     None
@@ -892,6 +1066,46 @@ unsafe extern "C" fn detour_localised_string_get(
     unsafe { orig(this, return_empty_if_missing) }
 }
 
+unsafe extern "C" fn detour_localised_string_resolve(this: *mut u8, fallback: *const c_char) {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if (this as usize) >= 0x1_0000 && HUD_HOOK_ACTIVE.load(Ordering::Acquire) {
+        // SAFETY: `fwLocalisedString::Resolve` receives a valid `fwLocalisedString*` (`>= 0x30` bytes).
+        // When `(flags & 1) == 0`, setting `flags = (flags & !0x02) | 0x04` and writing a static
+        // borrowed NUL-terminated UTF-8 pointer to `[this + 0x10]` matches RAGE's native GXT2 fast path.
+        let flags = unsafe { core::ptr::read_unaligned(this.add(LOCALISED_STRING_FLAGS_OFFSET)) };
+        if (flags & 1) == 0 {
+            let hash = unsafe {
+                core::ptr::read_unaligned(this.add(LOCALISED_STRING_HASH_OFFSET) as *const u32)
+            };
+            if hash != 0 {
+                if let Some(ptr) = lookup_override_cstr(hash) {
+                    RESOLVE_OVERRIDE_HITS.fetch_add(1, Ordering::Relaxed);
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            this.add(LOCALISED_STRING_FLAGS_OFFSET),
+                            (flags & !0x02) | 0x04,
+                        );
+                        core::ptr::write_unaligned(
+                            this.add(LOCALISED_STRING_PTR_OFFSET) as *mut *const c_char,
+                            ptr,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    let orig_addr = ORIG_LOCALISED_STRING_RESOLVE.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return;
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `fwLocalisedString::Resolve`.
+    let orig: LocalisedStringResolveFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(this, fallback) }
+}
+
 unsafe extern "C" fn detour_ctext_get_by_hash(
     slot_key: *mut u64,
     hash: u32,
@@ -915,6 +1129,56 @@ unsafe extern "C" fn detour_ctext_get_by_hash(
     unsafe { orig(slot_key, hash, raw_flag) }
 }
 
+unsafe extern "C" fn detour_track_title_hash_inner(out_hash: *mut u32, track: *const c_void) {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if (out_hash as usize) >= 0x1_0000 && HUD_HOOK_ACTIVE.load(Ordering::Acquire) {
+        if let Some(slot) = find_slot_by_track_ptr(track) {
+            let sentinel = current_title_sentinel_hash(slot);
+            if sentinel != 0 {
+                TRACK_INNER_OVERRIDE_HITS.fetch_add(1, Ordering::Relaxed);
+                unsafe {
+                    core::ptr::write_unaligned(out_hash, sentinel);
+                }
+                return;
+            }
+        }
+    }
+
+    let orig_addr = ORIG_TRACK_TITLE_HASH_INNER.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return;
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `GetTrackTitleHashFromTrack`.
+    let orig: TrackHashInnerFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(out_hash, track) }
+}
+
+unsafe extern "C" fn detour_track_artist_hash_inner(out_hash: *mut u32, track: *const c_void) {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if (out_hash as usize) >= 0x1_0000 && HUD_HOOK_ACTIVE.load(Ordering::Acquire) {
+        if let Some(slot) = find_slot_by_track_ptr(track) {
+            let sentinel = current_artist_sentinel_hash(slot);
+            if sentinel != 0 {
+                TRACK_INNER_OVERRIDE_HITS.fetch_add(1, Ordering::Relaxed);
+                unsafe {
+                    core::ptr::write_unaligned(out_hash, sentinel);
+                }
+                return;
+            }
+        }
+    }
+
+    let orig_addr = ORIG_TRACK_ARTIST_HASH_INNER.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return;
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `GetTrackArtistHashFromTrack`.
+    let orig: TrackHashInnerFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(out_hash, track) }
+}
+
 unsafe extern "C" fn detour_get_track_title_hash(handle: *const c_void) -> u32 {
     let _in_flight = DetourInFlightGuard::enter();
 
@@ -930,7 +1194,7 @@ unsafe extern "C" fn detour_get_track_title_hash(handle: *const c_void) -> u32 {
     if orig_hash == 0 && HUD_HOOK_ACTIVE.load(Ordering::Acquire) {
         let slot = ACTIVE_CUSTOM_SLOT.load(Ordering::Acquire);
         if slot < MAX_CUSTOM_SLOTS && SLOT_HASHES[slot].ready.load(Ordering::Acquire) {
-            let sentinel = SLOT_HASHES[slot].title.load(Ordering::Acquire);
+            let sentinel = current_title_sentinel_hash(slot);
             if sentinel != 0 {
                 TRACK_HASH_OVERRIDE_HITS.fetch_add(1, Ordering::Relaxed);
                 return sentinel;
@@ -956,7 +1220,7 @@ unsafe extern "C" fn detour_get_track_artist_hash(handle: *const c_void) -> u32 
     if orig_hash == 0 && HUD_HOOK_ACTIVE.load(Ordering::Acquire) {
         let slot = ACTIVE_CUSTOM_SLOT.load(Ordering::Acquire);
         if slot < MAX_CUSTOM_SLOTS && SLOT_HASHES[slot].ready.load(Ordering::Acquire) {
-            let sentinel = SLOT_HASHES[slot].artist.load(Ordering::Acquire);
+            let sentinel = current_artist_sentinel_hash(slot);
             if sentinel != 0 {
                 TRACK_HASH_OVERRIDE_HITS.fetch_add(1, Ordering::Relaxed);
                 return sentinel;

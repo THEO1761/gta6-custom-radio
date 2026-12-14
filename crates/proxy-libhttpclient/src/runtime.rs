@@ -653,13 +653,15 @@ pub fn run_mod_runtime(config_path: PathBuf) {
 
     match HudMetadataHook::install(module.base, module.image_size) {
         Ok(hud) => {
+            let has_resolve = hud.has_resolve_hook();
             let has_ctext = hud.has_ctext_hook();
             let has_track_hashes = hud.has_track_hash_hooks();
+            let has_inner_track = hud.has_inner_track_hash_hooks();
             ctrl.attach_hud(hud, &activated);
             log_line(
                 LogLevel::Info,
                 &format!(
-                    "installed native HUD metadata hooks (fwLocalisedString=true, CText_GetByHash={has_ctext}, track_title_artist_hash={has_track_hashes}, {} slot(s) bound)",
+                    "installed native HUD metadata hooks (GetString=true, Resolve={has_resolve}, CText_GetByHash={has_ctext}, track_outer={has_track_hashes}, track_inner={has_inner_track}, {} slot(s) bound)",
                     activated.slots.len()
                 ),
             );
@@ -724,9 +726,12 @@ pub fn run_mod_runtime(config_path: PathBuf) {
 
     let mut prev_mapping = [None; 8];
     let mut prev_active_slot: Option<usize> = None;
+    let mut prev_slot_tracks: [Option<usize>; SLOT_COUNT] = [None; SLOT_COUNT];
     let mut logged_first_injected = false;
+    let mut logged_first_resolve_hit = false;
     let mut logged_first_ctext_hit = false;
-    let mut logged_first_track_hash_hit = false;
+    let mut logged_first_track_inner_hit = false;
+    let mut logged_first_track_outer_hit = false;
 
     loop {
         let raw_mapping = hook.poll_active_hardware_slots(activated.mgr_ptr, &activated);
@@ -738,6 +743,29 @@ pub fn run_mod_runtime(config_path: PathBuf) {
         if effective_mapping != prev_mapping {
             audio_hook.update_hw_slot_mapping(effective_mapping);
             prev_mapping = effective_mapping;
+        }
+
+        if let (Some(hud), Some(skip)) = (&ctrl.hud, &stock_skip) {
+            let mut cur_tracks: [Option<usize>; SLOT_COUNT] = [None; SLOT_COUNT];
+            if ctrl.master_enabled {
+                for slot in &activated.slots {
+                    if slot.custom_slot_idx < SLOT_COUNT {
+                        cur_tracks[slot.custom_slot_idx] = skip.current_track_ptr(slot.station_ptr);
+                    }
+                }
+            }
+            for (slot_idx, track_opt) in cur_tracks.iter().copied().enumerate() {
+                if track_opt != prev_slot_tracks[slot_idx] {
+                    hud.set_slot_track_ptr(slot_idx, track_opt);
+                    if let Some(ptr) = track_opt {
+                        log_line(
+                            LogLevel::Debug,
+                            &format!("slot {slot_idx} native audRadioTrack=0x{ptr:016x}"),
+                        );
+                    }
+                    prev_slot_tracks[slot_idx] = track_opt;
+                }
+            }
         }
 
         let active_slot = if ctrl.master_enabled {
@@ -770,19 +798,45 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             prev_active_slot = active_slot;
         }
         if let Some(hud) = &ctrl.hud {
-            let (ctext_hits, track_hits) = hud.override_hit_counts();
-            if !logged_first_ctext_hit && ctext_hits > 0 {
+            let hits = hud.override_hit_counts();
+            if !logged_first_resolve_hit && hits.resolve_hits > 0 {
+                logged_first_resolve_hit = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "HUD fwLocalisedString::Resolve override active (hits={})",
+                        hits.resolve_hits
+                    ),
+                );
+            }
+            if !logged_first_ctext_hit && hits.ctext_hits > 0 {
                 logged_first_ctext_hit = true;
                 log_line(
                     LogLevel::Info,
-                    &format!("HUD CText_GetByHash override active (hits={ctext_hits})"),
+                    &format!(
+                        "HUD CText_GetByHash override active (hits={})",
+                        hits.ctext_hits
+                    ),
                 );
             }
-            if !logged_first_track_hash_hit && track_hits > 0 {
-                logged_first_track_hash_hit = true;
+            if !logged_first_track_inner_hit && hits.track_inner_hits > 0 {
+                logged_first_track_inner_hit = true;
                 log_line(
                     LogLevel::Info,
-                    &format!("HUD track title/artist hash override active (hits={track_hits})"),
+                    &format!(
+                        "HUD inner track title/artist override active (hits={})",
+                        hits.track_inner_hits
+                    ),
+                );
+            }
+            if !logged_first_track_outer_hit && hits.track_outer_hits > 0 {
+                logged_first_track_outer_hit = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "HUD outer track title/artist override active (hits={})",
+                        hits.track_outer_hits
+                    ),
                 );
             }
         }
