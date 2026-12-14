@@ -20,7 +20,7 @@ use crate::sigscan::{
 
 const MAX_CUSTOM_SLOTS: usize = 2;
 const FIELD_BUF_BYTES: usize = 256;
-const RING_SLOTS: usize = 4;
+const RING_SLOTS: usize = 32;
 const MAX_SLOT_COVER_BYTES: usize = 2 * 1024 * 1024;
 
 const LOCALISED_STRING_HASH_OFFSET: usize = 0x28;
@@ -51,6 +51,26 @@ pub fn mode_banner_tag(mode: PlaybackMode) -> &'static str {
         PlaybackMode::Sequential => "[顺序]",
         PlaybackMode::Shuffle => "[随机]",
         PlaybackMode::RepeatOne => "[单曲循环]",
+    }
+}
+
+/// Returns `true` when Win32 `LANGID` primary language (`lang_id & 0x03FF`) is CJK:
+/// Chinese (`0x04`), Japanese (`0x11`), or Korean (`0x12`).
+pub fn is_cjk_lang_id(lang_id: u16) -> bool {
+    matches!(lang_id & 0x03FF, 0x04 | 0x11 | 0x12)
+}
+
+/// Queries the OS UI language (`GetUserDefaultUILanguage` on Windows) to detect CJK support.
+pub fn detect_system_cjk_support() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: `GetUserDefaultUILanguage` takes no arguments and returns a Win32 `LANGID`.
+        let lang_id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+        is_cjk_lang_id(lang_id)
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
@@ -276,6 +296,7 @@ struct CachedSlotInput {
 }
 
 struct WriterState {
+    cjk_supported: bool,
     slots: [Option<CachedSlotInput>; MAX_CUSTOM_SLOTS],
     covers: [Option<CoverImage>; MAX_CUSTOM_SLOTS],
 }
@@ -283,6 +304,7 @@ struct WriterState {
 impl WriterState {
     const fn new() -> Self {
         Self {
+            cjk_supported: true,
             slots: [None, None],
             covers: [None, None],
         }
@@ -293,7 +315,6 @@ static HUD_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HUD_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HUD_DETOUR_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOCALISED_STRING_GET: AtomicUsize = AtomicUsize::new(0);
-static CJK_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 // Hot 32-byte L1 cache-line lookup table scanned on every fwLocalisedString::GetString call.
 static SLOT_HASHES: [SlotHashes; MAX_CUSTOM_SLOTS] = [const { SlotHashes::new() }; 2];
@@ -434,11 +455,11 @@ impl HudMetadataHook {
             .store(artist_hash.unwrap_or(0), Ordering::Release);
     }
 
-    /// Sets whether the active game font/locale renders UTF-8 CJK glyphs natively.
+    /// Overrides whether the active game font/locale renders UTF-8 CJK glyphs natively.
     pub fn set_cjk_supported(&self, supported: bool) {
-        let prev = CJK_SUPPORTED.swap(supported, Ordering::AcqRel);
-        if prev != supported {
-            let guard = lock_writer_state();
+        let mut guard = lock_writer_state();
+        if guard.cjk_supported != supported {
+            guard.cjk_supported = supported;
             for (slot, cached_opt) in guard.slots.iter().enumerate() {
                 if let Some(cached) = cached_opt {
                     apply_slot_display(slot, cached, supported);
@@ -466,13 +487,18 @@ impl HudMetadataHook {
         };
 
         let mut guard = lock_writer_state();
-        let cjk_supported = CJK_SUPPORTED.load(Ordering::Acquire);
+        let cjk_supported = guard.cjk_supported;
         apply_slot_display(slot, &cached, cjk_supported);
         guard.slots[slot] = Some(cached);
     }
 
-    /// Caches a `CoverImage` for custom slot `0..2` strictly within the `< 8 MB` texture budget
-    /// and increments the slot's cover generation counter.
+    /// Validates and stages a `256x256` RGBA `CoverImage` for custom slot `0..2` in bounded
+    /// `< 8 MB` system RAM (`512 KB` for two slots) and increments the cover generation counter.
+    ///
+    /// Architectural note: On Xbox Scarlett (`game_scarlett_master.exe` under Vodka/Larp D3D12X),
+    /// `grcTextureScarlett` uses hardware-tiled memory and our global constraints forbid hooking
+    /// DX12 `Present` or Streamline swapchains. Staging covers here with monotonic generation
+    /// counters keeps the cache strictly `< 8 MB` and ready for a future safe TXD bridge.
     pub fn upload_slot_cover(&self, slot: usize, cover: &CoverImage) {
         if slot >= MAX_CUSTOM_SLOTS {
             return;
@@ -535,30 +561,39 @@ fn apply_slot_display(slot: usize, cached: &CachedSlotInput, cjk_supported: bool
     let clean_title = sanitize_for_locale(&cached.meta.title, cjk_supported);
     let clean_artist = sanitize_for_locale(&cached.meta.artist, cjk_supported);
 
+    let active_banner = cached.banner.as_ref().and_then(|(tag, expiry_ms)| {
+        let clean_tag = sanitize_for_locale(tag, cjk_supported);
+        if now_ms <= *expiry_ms && !clean_tag.trim().is_empty() {
+            Some((clean_tag, *expiry_ms))
+        } else {
+            None
+        }
+    });
+
+    // Clear any stale/expired banner BEFORE publishing new title/artist strings so the UI
+    // thread never pairs the new track's title with a previous track's banner.
+    if active_banner.is_none() {
+        rings.banner_expiry_ms.store(0, Ordering::Release);
+    }
+
     rings.station.write_str(&clean_station);
     rings.title.write_str(&clean_title);
     rings.artist_plain.write_str(&clean_artist);
 
-    if let Some((ref tag, expiry_ms)) = cached.banner {
-        let clean_tag = sanitize_for_locale(tag, cjk_supported);
-        if now_ms <= expiry_ms && !clean_tag.trim().is_empty() {
-            let formatted =
-                format_artist_with_banner(&clean_artist, Some((&clean_tag, expiry_ms)), now_ms);
-            rings.artist_banner.write_str(&formatted);
-            rings.banner_expiry_ms.store(expiry_ms, Ordering::Release);
-        } else {
-            rings.banner_expiry_ms.store(0, Ordering::Release);
-        }
-    } else {
-        rings.banner_expiry_ms.store(0, Ordering::Release);
+    if let Some((clean_tag, expiry_ms)) = active_banner {
+        let formatted =
+            format_artist_with_banner(&clean_artist, Some((&clean_tag, expiry_ms)), now_ms);
+        rings.artist_banner.write_str(&formatted);
+        rings.banner_expiry_ms.store(expiry_ms, Ordering::Release);
     }
 
     SLOT_HASHES[slot].ready.store(true, Ordering::Release);
 }
 
 fn reset_hud_state() {
-    CJK_SUPPORTED.store(true, Ordering::Release);
+    let system_cjk = detect_system_cjk_support();
     let mut guard = lock_writer_state();
+    guard.cjk_supported = system_cjk;
     guard.slots = [None, None];
     guard.covers = [None, None];
     for idx in 0..MAX_CUSTOM_SLOTS {
@@ -629,6 +664,15 @@ fn lookup_override_cstr(hash: u32) -> Option<*const c_char> {
     None
 }
 
+#[inline]
+fn fallback_empty_or_null(return_empty_if_missing: u8) -> *const c_char {
+    if return_empty_if_missing != 0 {
+        c"".as_ptr()
+    } else {
+        core::ptr::null()
+    }
+}
+
 unsafe extern "C" fn detour_localised_string_get(
     this: *mut u8,
     return_empty_if_missing: u8,
@@ -636,11 +680,7 @@ unsafe extern "C" fn detour_localised_string_get(
     let _in_flight = DetourInFlightGuard::enter();
 
     if (this as usize) < 0x1_0000 {
-        return if return_empty_if_missing != 0 {
-            c"".as_ptr()
-        } else {
-            core::ptr::null()
-        };
+        return fallback_empty_or_null(return_empty_if_missing);
     }
 
     if HUD_HOOK_ACTIVE.load(Ordering::Acquire) {
@@ -661,7 +701,7 @@ unsafe extern "C" fn detour_localised_string_get(
 
     let orig_addr = ORIG_LOCALISED_STRING_GET.load(Ordering::Acquire);
     if orig_addr == 0 {
-        return core::ptr::null();
+        return fallback_empty_or_null(return_empty_if_missing);
     }
     // SAFETY: `orig_addr` is the valid MinHook trampoline for `fwLocalisedString::GetString`.
     let orig: LocalisedStringGetFn = unsafe { core::mem::transmute(orig_addr) };

@@ -10,8 +10,9 @@ static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use game_hooks::audio_hook::HookError;
 use game_hooks::hud_hook::{
-    format_artist_with_banner, mode_banner_tag, monotonic_now_ms, sanitize_for_locale,
-    HudMetadataHook, BANNER_DURATION_MS, RELOAD_BANNER_TAG, SIG_LOCALISED_STRING_GET,
+    detect_system_cjk_support, format_artist_with_banner, is_cjk_lang_id, mode_banner_tag,
+    monotonic_now_ms, sanitize_for_locale, HudMetadataHook, BANNER_DURATION_MS, RELOAD_BANNER_TAG,
+    SIG_LOCALISED_STRING_GET,
 };
 use game_hooks::sigscan::{count_matches, parse_pe64_sections, scan_bytes};
 use radio_core::config::{PlaybackMode, StationConfig};
@@ -563,6 +564,195 @@ fn test_cover_cache_tracks_generations_and_stays_under_8mb_budget() {
     };
     hook.upload_slot_cover(1, &oversized_cover);
     assert_eq!(hook.cached_cover_generation(1), 1);
+
+    drop(hook);
+    unsafe {
+        VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE);
+    }
+}
+
+fn alloc_synthetic_hook_image() -> (usize, usize, usize) {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+    };
+
+    let image_size = 0x3000usize;
+    let pe_template =
+        build_synthetic_pe64_image(image_size, &[(b".text\0\0\0", 0x1000, 0x1000, 0x6000_0020)]);
+    let base = unsafe {
+        VirtualAlloc(
+            core::ptr::null(),
+            image_size,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_EXECUTE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(base, 0);
+
+    let fn_rva = 0x1200usize;
+    unsafe {
+        let code = core::slice::from_raw_parts_mut(base as *mut u8, image_size);
+        code.copy_from_slice(&pe_template);
+        code[fn_rva..fn_rva + SIG_LOCALISED_STRING_GET.bytes.len()]
+            .copy_from_slice(SIG_LOCALISED_STRING_GET.bytes);
+
+        let helper_rva = fn_rva + 0x80;
+        let rel = (helper_rva as isize) - ((fn_rva + 0x10) as isize);
+        code[fn_rva + 0x0C..fn_rva + 0x10].copy_from_slice(&(rel as i32).to_le_bytes());
+        code[helper_rva] = 0xC3;
+        code[fn_rva + 0x20] = 0x00;
+
+        let epilogue = [
+            0x48, 0x8B, 0x46, 0x10, 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5E, 0xC3,
+        ];
+        code[fn_rva + 0x21..fn_rva + 0x21 + epilogue.len()].copy_from_slice(&epilogue);
+        code[fn_rva + 0x36..fn_rva + 0x36 + epilogue.len()].copy_from_slice(&epilogue);
+    }
+
+    (base, image_size, fn_rva)
+}
+
+#[test]
+fn test_is_cjk_lang_id_and_system_locale_detection() {
+    use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+
+    assert!(is_cjk_lang_id(0x0804)); // zh-CN
+    assert!(is_cjk_lang_id(0x0404)); // zh-TW
+    assert!(is_cjk_lang_id(0x0411)); // ja-JP
+    assert!(is_cjk_lang_id(0x0412)); // ko-KR
+    assert!(!is_cjk_lang_id(0x0409)); // en-US
+    assert!(!is_cjk_lang_id(0x0407)); // de-DE
+
+    let system_cjk = detect_system_cjk_support();
+    let _serial = HOOK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (base, image_size, fn_rva) = alloc_synthetic_hook_image();
+    let hook = HudMetadataHook::install(base, image_size).expect("install hud hook");
+    hook.bind_slot_hashes(0, 0x914C_61B6, None, None);
+
+    let meta = TrackMeta {
+        title: "Track".to_owned(),
+        artist: "Artist".to_owned(),
+    };
+    hook.update_slot_display(0, "夜行电音", &meta, None);
+
+    let get_string_fn: unsafe extern "C" fn(*mut u8, u8) -> *const c_char =
+        unsafe { core::mem::transmute(base + fn_rva) };
+    let fallback = b"Stock\0";
+    let mut obj = SyntheticLocalisedString::new(fallback.as_ptr().cast(), 0x914C_61B6, 0);
+    let actual = unsafe {
+        CStr::from_ptr(get_string_fn(
+            (&mut obj as *mut SyntheticLocalisedString).cast(),
+            0,
+        ))
+        .to_str()
+        .unwrap()
+        .to_owned()
+    };
+    assert_eq!(actual, sanitize_for_locale("夜行电音", system_cjk));
+
+    drop(hook);
+    unsafe {
+        VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE);
+    }
+}
+
+#[test]
+fn test_concurrent_ui_reader_and_writer_stress() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+
+    let _serial = HOOK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (base, image_size, fn_rva) = alloc_synthetic_hook_image();
+    let hook = HudMetadataHook::install(base, image_size).expect("install hud hook");
+    hook.bind_slot_hashes(0, 0x914C_61B6, Some(0x1111_2222), Some(0x3333_4444));
+    hook.update_slot_display(
+        0,
+        "Init Station",
+        &TrackMeta {
+            title: "Init Title".to_owned(),
+            artist: "Init Artist".to_owned(),
+        },
+        None,
+    );
+
+    let done = AtomicBool::new(false);
+    let fn_addr = base + fn_rva;
+
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let get_string_fn: unsafe extern "C" fn(*mut u8, u8) -> *const c_char =
+                    unsafe { core::mem::transmute(fn_addr) };
+                let fallback = b"Stock Label\0";
+                let mut st =
+                    SyntheticLocalisedString::new(fallback.as_ptr().cast(), 0x914C_61B6, 0);
+                let mut title =
+                    SyntheticLocalisedString::new(fallback.as_ptr().cast(), 0x1111_2222, 0);
+                let mut artist =
+                    SyntheticLocalisedString::new(fallback.as_ptr().cast(), 0x3333_4444, 0);
+                let mut stock =
+                    SyntheticLocalisedString::new(fallback.as_ptr().cast(), 0xDEAD_BEEF, 0);
+
+                for _ in 0..2_000 {
+                    for ptr in [
+                        (&mut st as *mut SyntheticLocalisedString).cast(),
+                        (&mut title as *mut SyntheticLocalisedString).cast(),
+                        (&mut artist as *mut SyntheticLocalisedString).cast(),
+                    ] {
+                        let cstr_ptr = unsafe { get_string_fn(ptr, 0) };
+                        assert!(!cstr_ptr.is_null());
+                        let s = unsafe { CStr::from_ptr(cstr_ptr).to_str() }
+                            .expect("concurrent UI read must always yield valid UTF-8");
+                        assert!(!s.contains('□'));
+                        assert!(!s.contains('\u{FFFD}'));
+                    }
+                    let stock_ptr = unsafe {
+                        get_string_fn((&mut stock as *mut SyntheticLocalisedString).cast(), 0)
+                    };
+                    assert_eq!(
+                        unsafe { CStr::from_ptr(stock_ptr).to_str().unwrap() },
+                        "Stock Label"
+                    );
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            });
+        }
+
+        scope.spawn(|| {
+            for idx in 0..200u64 {
+                let meta = TrackMeta {
+                    title: format!("夜行曲目 #{idx}"),
+                    artist: if idx % 3 == 0 {
+                        String::new()
+                    } else {
+                        format!("Artist {idx}")
+                    },
+                };
+                let banner = if idx % 2 == 0 {
+                    Some((
+                        mode_banner_tag(PlaybackMode::RepeatOne),
+                        monotonic_now_ms() + 15,
+                    ))
+                } else {
+                    None
+                };
+                hook.update_slot_display(0, "自定义电台 1", &meta, banner);
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        scope.spawn(|| {
+            for idx in 0..200u64 {
+                hook.set_cjk_supported(idx % 2 == 0);
+            }
+        });
+    });
 
     drop(hook);
     unsafe {
