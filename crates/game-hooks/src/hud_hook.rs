@@ -13,10 +13,7 @@ use radio_core::cover::CoverImage;
 use radio_core::metadata::TrackMeta;
 
 pub use crate::audio_hook::HookError;
-use crate::sigscan::{
-    find_unique_in_spans, parse_pe64_sections, readable_spans, text_readable_spans,
-    MappedGameModule, Signature,
-};
+use crate::sigscan::{find_unique_in_spans, module_from_memory, text_readable_spans, Signature};
 
 const MAX_CUSTOM_SLOTS: usize = 2;
 const FIELD_BUF_BYTES: usize = 256;
@@ -349,37 +346,8 @@ impl HudMetadataHook {
     /// `SIG_LOCALISED_STRING_GET`, and installs a lock-free `minhook` detour on
     /// `fwLocalisedString::GetString`.
     pub fn install(module_base: usize, module_size: usize) -> Result<Self, HookError> {
-        if module_base < 0x1_0000 || module_size < 0x1000 {
-            return Err(HookError::SignatureMismatch(
-                "invalid module base or image size".to_owned(),
-            ));
-        }
-
-        let header_probe_len = module_size.min(0x1_0000);
-        let header_spans = readable_spans(module_base, header_probe_len);
-        let Some(&(hdr_start, hdr_len)) = header_spans.first() else {
-            return Err(HookError::SignatureMismatch(
-                "module header is not readable memory".to_owned(),
-            ));
-        };
-        if hdr_start != module_base || hdr_len < 0x40 {
-            return Err(HookError::SignatureMismatch(
-                "module PE64 header is truncated or unreadable".to_owned(),
-            ));
-        }
-
-        // SAFETY: `readable_spans` verified `[module_base, module_base + hdr_len)` is committed readable.
-        let header_slice =
-            unsafe { core::slice::from_raw_parts(module_base as *const u8, hdr_len) };
-        let sections = parse_pe64_sections(header_slice).ok_or_else(|| {
-            HookError::SignatureMismatch("invalid PE64 header or section table".to_owned())
-        })?;
-
-        let module = MappedGameModule {
-            base: module_base,
-            image_size: module_size,
-            sections,
-        };
+        let module =
+            module_from_memory(module_base, module_size).map_err(HookError::SignatureMismatch)?;
         let spans = text_readable_spans(&module).map_err(HookError::SignatureMismatch)?;
         let matched = find_unique_in_spans(
             &spans,

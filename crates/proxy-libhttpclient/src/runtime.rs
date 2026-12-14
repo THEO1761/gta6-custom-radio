@@ -9,9 +9,15 @@ use std::time::Duration;
 use game_hooks::audio_hook::RadioAudioHook;
 use game_hooks::sigscan::find_game_module;
 use game_hooks::stations::{ActivatedSlots, HookStatus, ResolvedGlobals, StationTableHook};
+use game_hooks::{
+    mode_banner_tag, monotonic_now_ms, HudMetadataHook, StockSkipController, BANNER_DURATION_MS,
+    RELOAD_BANNER_TAG,
+};
 use input_mapper::{InputBindings, InputRunner, RadioAction};
-use radio_core::config::{ConfigWatcher, RadioConfig};
+use radio_core::config::{ConfigWatcher, RadioConfig, StationConfig};
+use radio_core::cover::load_or_generate_cover;
 use radio_core::decoder::{AudioConsumer, AudioPipeline};
+use radio_core::metadata::TrackMeta;
 use radio_core::playlist::BankManager;
 
 use crate::logger::{log_line, set_log_level, LogLevel};
@@ -31,6 +37,8 @@ struct RuntimeController {
     pipes: [AudioPipeline; SLOT_COUNT],
     last_loaded: [Option<PathBuf>; SLOT_COUNT],
     consecutive_errors: [usize; SLOT_COUNT],
+    hud: Option<HudMetadataHook>,
+    bound_slots: [bool; SLOT_COUNT],
 }
 
 impl RuntimeController {
@@ -68,9 +76,99 @@ impl RuntimeController {
             pipes: [pipe0, pipe1],
             last_loaded: [None, None],
             consecutive_errors: [0; SLOT_COUNT],
+            hud: None,
+            bound_slots: [false; SLOT_COUNT],
         };
         ctrl.sync_all(true);
         (ctrl, [cons0, cons1])
+    }
+
+    fn attach_hud(&mut self, hud: HudMetadataHook, activated: &ActivatedSlots) {
+        self.hud = Some(hud);
+        self.bind_activated_slots(activated, true, None);
+    }
+
+    fn bind_activated_slots(
+        &mut self,
+        activated: &ActivatedSlots,
+        force_refresh: bool,
+        banner_tag: Option<&str>,
+    ) {
+        for slot in &activated.slots {
+            let idx = slot.custom_slot_idx;
+            if idx >= SLOT_COUNT {
+                continue;
+            }
+            let newly_bound = !self.bound_slots[idx];
+            if newly_bound || force_refresh {
+                if let Some(hud) = &self.hud {
+                    hud.bind_slot_hashes(idx, slot.name_hash, None, None);
+                }
+                self.bound_slots[idx] = true;
+                self.push_slot_display(idx, banner_tag);
+                self.push_slot_cover(idx);
+            }
+        }
+    }
+
+    fn slot_display_info(&self, slot_idx: usize) -> (&str, TrackMeta) {
+        if let Some(st) = self.bank.active_slot_ref(slot_idx) {
+            let name = if st.config().name.trim().is_empty() {
+                st.config().id.as_str()
+            } else {
+                st.config().name.as_str()
+            };
+            let meta = st
+                .current_track()
+                .map_or_else(TrackMeta::default, |t| t.meta.clone());
+            (name, meta)
+        } else {
+            ("", TrackMeta::default())
+        }
+    }
+
+    fn push_slot_display(&self, slot_idx: usize, banner_tag: Option<&str>) {
+        if slot_idx >= SLOT_COUNT || !self.bound_slots[slot_idx] {
+            return;
+        }
+        let Some(hud) = &self.hud else {
+            return;
+        };
+        let (station_name, meta) = self.slot_display_info(slot_idx);
+        let banner =
+            banner_tag.map(|tag| (tag, monotonic_now_ms().saturating_add(BANNER_DURATION_MS)));
+        hud.update_slot_display(slot_idx, station_name, &meta, banner);
+    }
+
+    fn push_slot_cover(&self, slot_idx: usize) {
+        if slot_idx >= SLOT_COUNT || !self.bound_slots[slot_idx] {
+            return;
+        }
+        let Some(hud) = &self.hud else {
+            return;
+        };
+        let default_cfg = StationConfig::default();
+        let cfg = self
+            .bank
+            .active_slot_ref(slot_idx)
+            .map_or(&default_cfg, |s| s.config());
+        let cover = load_or_generate_cover(cfg, &self.config_root);
+        hud.upload_slot_cover(slot_idx, &cover);
+    }
+
+    fn push_all_covers(&self) {
+        for slot_idx in 0..SLOT_COUNT {
+            self.push_slot_cover(slot_idx);
+        }
+    }
+
+    fn push_all_hud(&self, banner_tag: Option<&str>, include_covers: bool) {
+        for slot_idx in 0..SLOT_COUNT {
+            self.push_slot_display(slot_idx, banner_tag);
+            if include_covers {
+                self.push_slot_cover(slot_idx);
+            }
+        }
     }
 
     fn enabled_station_count(&self) -> usize {
@@ -87,9 +185,10 @@ impl RuntimeController {
         let Some(st) = self.bank.active_slot_ref(slot_idx) else {
             self.pipes[slot_idx].set_volume(0.0);
             self.pipes[slot_idx].set_paused(true);
-            if self.last_loaded[slot_idx].is_some() {
+            if force_reload || self.last_loaded[slot_idx].is_some() {
                 self.last_loaded[slot_idx] = None;
                 self.pipes[slot_idx].load_track(None);
+                self.push_slot_display(slot_idx, None);
             }
             return;
         };
@@ -106,6 +205,7 @@ impl RuntimeController {
         if force_reload || self.last_loaded[slot_idx] != desired {
             self.last_loaded[slot_idx] = desired.clone();
             self.pipes[slot_idx].load_track(desired);
+            self.push_slot_display(slot_idx, None);
             if let Some(track) = st.current_track() {
                 let artist = if track.meta.artist.is_empty() {
                     "Unknown Artist"
@@ -124,6 +224,47 @@ impl RuntimeController {
                 );
             }
         }
+    }
+
+    fn dispatch_runtime_action(
+        &mut self,
+        action: RadioAction,
+        active_slot: Option<usize>,
+        watcher: &mut ConfigWatcher,
+        station_hook: &StationTableHook,
+        stock_skip: Option<&StockSkipController>,
+    ) -> bool {
+        if matches!(action, RadioAction::NextTrack | RadioAction::PrevTrack)
+            && active_slot.is_none()
+        {
+            match (stock_skip, station_hook.active_tuned_station_info()) {
+                (Some(skip), Some((station_ptr, station_hash))) => {
+                    let kind = skip.classify_station(station_hash, station_hook);
+                    let outcome = skip.handle_action(kind, action, Some(station_ptr));
+                    log_line(
+                        LogLevel::Info,
+                        &format!(
+                            "stock skip action={action} hash=0x{station_hash:08x} kind={kind:?} outcome={outcome:?}"
+                        ),
+                    );
+                }
+                (Some(_), None) => {
+                    log_line(
+                        LogLevel::Debug,
+                        &format!("stock skip ignored ({action}): no active tuned station"),
+                    );
+                }
+                (None, _) => {
+                    log_line(
+                        LogLevel::Debug,
+                        &format!("stock skip unavailable for {action} while on stock radio"),
+                    );
+                }
+            }
+            return false;
+        }
+
+        self.handle_action(action, active_slot, watcher)
     }
 
     fn handle_action(
@@ -155,6 +296,8 @@ impl RuntimeController {
                     let paused = st.toggle_pause();
                     let name = st.config().name.clone();
                     self.sync_slot(target_slot, false);
+                    let banner = paused.then_some("[Paused]");
+                    self.push_slot_display(target_slot, banner);
                     log_line(
                         LogLevel::Info,
                         &format!("slot {target_slot} ({name}) paused={paused}"),
@@ -165,9 +308,11 @@ impl RuntimeController {
             RadioAction::CycleMode => {
                 if let Some(st) = self.bank.active_slot(target_slot) {
                     let mode = st.cycle_mode();
+                    let name = st.config().name.clone();
+                    self.push_slot_display(target_slot, Some(mode_banner_tag(mode)));
                     log_line(
                         LogLevel::Info,
-                        &format!("slot {target_slot} ({}) mode -> {mode:?}", st.config().name),
+                        &format!("slot {target_slot} ({name}) mode -> {mode:?}"),
                     );
                 }
                 false
@@ -181,6 +326,7 @@ impl RuntimeController {
                 if self.bank.switch_bank(delta) {
                     self.consecutive_errors = [0; SLOT_COUNT];
                     self.sync_all(true);
+                    self.push_all_covers();
                     let s0 = self
                         .bank
                         .active_slot_ref(0)
@@ -242,6 +388,7 @@ impl RuntimeController {
         self.cfg = new_cfg;
         self.consecutive_errors = [0; SLOT_COUNT];
         self.sync_all(false);
+        self.push_all_hud(Some(RELOAD_BANNER_TAG), true);
         log_line(
             LogLevel::Info,
             &format!(
@@ -324,11 +471,12 @@ fn maybe_expand_activated_slots(
     resolved: &ResolvedGlobals,
     activated: &mut ActivatedSlots,
     desired_slots: usize,
-) {
+) -> bool {
     let target = desired_slots.clamp(1, SLOT_COUNT);
     if target <= activated.slots.len() {
-        return;
+        return false;
     }
+    let mut expanded = false;
     if let Some(updated) = hook.activate_custom_slots(resolved, target) {
         for slot in &updated.slots {
             if !activated
@@ -336,6 +484,7 @@ fn maybe_expand_activated_slots(
                 .iter()
                 .any(|s| s.custom_slot_idx == slot.custom_slot_idx)
             {
+                expanded = true;
                 log_line(
                     LogLevel::Info,
                     &format!(
@@ -347,6 +496,7 @@ fn maybe_expand_activated_slots(
         }
         *activated = updated;
     }
+    expanded
 }
 
 /// Runs the complete custom radio mod pipeline on the background runtime thread.
@@ -461,6 +611,42 @@ pub fn run_mod_runtime(config_path: PathBuf) {
         );
     }
 
+    match HudMetadataHook::install(module.base, module.image_size) {
+        Ok(hud) => {
+            ctrl.attach_hud(hud, &activated);
+            log_line(
+                LogLevel::Info,
+                &format!(
+                    "installed native fwLocalisedString::GetString HUD metadata hook ({} slot(s) bound)",
+                    activated.slots.len()
+                ),
+            );
+        }
+        Err(err) => {
+            log_line(
+                LogLevel::Warn,
+                &format!("HUD metadata hook unavailable ({err}); continuing without HUD override"),
+            );
+        }
+    }
+
+    let stock_skip = match StockSkipController::install(module.base, module.image_size) {
+        Ok(skip) => {
+            log_line(
+                LogLevel::Info,
+                "resolved native stock-radio track skip handlers (20 music stations ready, talk stations excluded)",
+            );
+            Some(skip)
+        }
+        Err(err) => {
+            log_line(
+                LogLevel::Warn,
+                &format!("stock track-skip signatures unavailable ({err}); continuing without stock skip"),
+            );
+            None
+        }
+    };
+
     let submix_slots: Vec<(usize, i16, i16, i16, i16)> = submix
         .slots
         .iter()
@@ -552,12 +738,14 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             match reload_res {
                 Ok(new_cfg) => {
                     let controls_changed = ctrl.apply_reloaded_config(new_cfg);
-                    maybe_expand_activated_slots(
+                    if maybe_expand_activated_slots(
                         &mut hook,
                         &resolved,
                         &mut activated,
                         ctrl.enabled_station_count(),
-                    );
+                    ) {
+                        ctrl.bind_activated_slots(&activated, false, Some(RELOAD_BANNER_TAG));
+                    }
                     if controls_changed {
                         respawn_input_runner(&mut input_runner, &ctrl.cfg, &tx, &mut running);
                     }
@@ -572,14 +760,22 @@ pub fn run_mod_runtime(config_path: PathBuf) {
         }
 
         while let Ok(action) = rx.try_recv() {
-            let controls_changed = ctrl.handle_action(action, active_slot, &mut watcher);
-            if matches!(action, RadioAction::HotReload) {
-                maybe_expand_activated_slots(
+            let controls_changed = ctrl.dispatch_runtime_action(
+                action,
+                active_slot,
+                &mut watcher,
+                &hook,
+                stock_skip.as_ref(),
+            );
+            if matches!(action, RadioAction::HotReload)
+                && maybe_expand_activated_slots(
                     &mut hook,
                     &resolved,
                     &mut activated,
                     ctrl.enabled_station_count(),
-                );
+                )
+            {
+                ctrl.bind_activated_slots(&activated, false, Some(RELOAD_BANNER_TAG));
             }
             if controls_changed {
                 respawn_input_runner(&mut input_runner, &ctrl.cfg, &tx, &mut running);
@@ -777,5 +973,363 @@ enabled = true
         assert!(running.load(Ordering::Acquire));
         runner.stop();
         assert!(!running.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_runtime_wires_hud_updates_and_stock_skip_when_not_on_custom_slot() {
+        use core::ffi::{c_char, CStr};
+        use core::sync::atomic::{AtomicU64, AtomicUsize};
+        use game_hooks::stations::ResolvedGlobals;
+        use game_hooks::{HudMetadataHook, StockSkipController, SIG_LOCALISED_STRING_GET};
+        use std::sync::Mutex;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+        };
+
+        static STOCK_MOCK_LOCK: Mutex<()> = Mutex::new(());
+        static NEXT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SEEK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_DELTA_BITS: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn mock_add(_station: *mut u8, delta: f64) -> u8 {
+            NEXT_CALLS.fetch_add(1, Ordering::SeqCst);
+            LAST_DELTA_BITS.store(delta.to_bits(), Ordering::SeqCst);
+            1
+        }
+        unsafe extern "C" fn mock_seek(_station: *mut u8, _pos: f64) -> u8 {
+            SEEK_CALLS.fetch_add(1, Ordering::SeqCst);
+            1
+        }
+        unsafe extern "C" fn mock_get_track(_station: *mut u8) -> *mut u8 {
+            core::ptr::null_mut()
+        }
+        unsafe extern "C" fn mock_dur(_track: *mut u8) -> f64 {
+            120.0
+        }
+        unsafe extern "C" fn mock_pos(_track: *mut u8) -> f64 {
+            10.0
+        }
+
+        #[repr(C)]
+        struct FakeLocString {
+            _pad0: [u8; 0x10],
+            cached_utf8: *const c_char,
+            _pad1: [u8; 0x10],
+            hash: u32,
+            _pad2: [u8; 3],
+            flags: u8,
+        }
+
+        let _lock = STOCK_MOCK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        NEXT_CALLS.store(0, Ordering::SeqCst);
+        SEEK_CALLS.store(0, Ordering::SeqCst);
+
+        let dir = TempDir::new("hud_and_stock_skip");
+        let st0_dir = dir.path.join("st0");
+        let st1_dir = dir.path.join("st1");
+        let st2_dir = dir.path.join("st2");
+        fs::create_dir_all(&st0_dir).unwrap();
+        fs::create_dir_all(&st1_dir).unwrap();
+        fs::create_dir_all(&st2_dir).unwrap();
+
+        let track0_a = st0_dir.join("Artist A - First Song.wav");
+        let track0_b = st0_dir.join("Artist B - Second Song.wav");
+        write_wav(&track0_a, 4_800, 0.5);
+        write_wav(&track0_b, 4_800, 0.5);
+        write_wav(&st1_dir.join("Artist C - Track C.wav"), 4_800, 0.5);
+        write_wav(&st2_dir.join("Artist D - Bank Two.wav"), 4_800, 0.5);
+
+        let cfg_path = dir.path.join("custom_radio.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+enabled = true
+log_level = "info"
+
+[[stations]]
+id = "s0"
+name = "Night Drive"
+folder = "st0"
+mode = "sequential"
+
+[[stations]]
+id = "s1"
+name = "Vice Synth"
+folder = "st1"
+mode = "sequential"
+
+[[stations]]
+id = "s2"
+name = "Bank Two FM"
+folder = "st2"
+mode = "sequential"
+"#,
+        )
+        .unwrap();
+
+        // Build synthetic PE64 image with SIG_LOCALISED_STRING_GET for HudMetadataHook.
+        let image_size = 0x3000usize;
+        let base = unsafe {
+            VirtualAlloc(
+                core::ptr::null(),
+                image_size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+
+        let fn_rva = 0x1200usize;
+        unsafe {
+            let buf = core::slice::from_raw_parts_mut(base as *mut u8, image_size);
+            buf.fill(0);
+            buf[0..2].copy_from_slice(b"MZ");
+            let e_lfanew = 0x80usize;
+            buf[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+            buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+            buf[e_lfanew + 4..e_lfanew + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+            buf[e_lfanew + 6..e_lfanew + 8].copy_from_slice(&1u16.to_le_bytes());
+            buf[e_lfanew + 20..e_lfanew + 22].copy_from_slice(&240u16.to_le_bytes());
+            let opt = e_lfanew + 24;
+            buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+            buf[opt + 56..opt + 60].copy_from_slice(&(image_size as u32).to_le_bytes());
+            buf[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+            let sec = opt + 240;
+            buf[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+            buf[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[sec + 20..sec + 24].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+            buf[fn_rva..fn_rva + SIG_LOCALISED_STRING_GET.bytes.len()]
+                .copy_from_slice(SIG_LOCALISED_STRING_GET.bytes);
+            let helper_rva = fn_rva + 0x80;
+            let rel = (helper_rva as isize) - ((fn_rva + 0x10) as isize);
+            buf[fn_rva + 0x0C..fn_rva + 0x10].copy_from_slice(&(rel as i32).to_le_bytes());
+            buf[helper_rva] = 0xC3;
+            buf[fn_rva + 0x20] = 0x00;
+            let epilogue = [
+                0x48, 0x8B, 0x46, 0x10, 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5E, 0xC3,
+            ];
+            buf[fn_rva + 0x21..fn_rva + 0x21 + epilogue.len()].copy_from_slice(&epilogue);
+            buf[fn_rva + 0x36..fn_rva + 0x36 + epilogue.len()].copy_from_slice(&epilogue);
+        }
+
+        // Build synthetic StationTableHook with slot 0 = 0x914C_61B6, slot 1 = 0x8F99_89F8, stock idx 0 = music 0x2222_3333.
+        let mut data_img = vec![0u8; 0x200];
+        let mgr_ptr_rva = 0x80usize;
+        let mut mgr_buf = vec![0u8; 0x1000];
+        let mut station_bufs = vec![vec![0u8; 0x400]; 24];
+        let mut settings_bufs = vec![vec![0u8; 64]; 24];
+        for i in 0..24usize {
+            let (flags, hash, order, tracks) = match i {
+                0 => (0x0000_0002u32, 0x2222_3333u32, 100u32, 1u32),
+                22 => (0x0000_0006u32, 0x914C_61B6u32, 17_000u32, 0u32),
+                23 => (0x0000_0012u32, 0x8F99_89F8u32, 22_000u32, 1u32),
+                _ => (0x0000_0002u32, 0x1000_0000 + i as u32, i as u32 * 100, 1u32),
+            };
+            settings_bufs[i][0x01..0x05].copy_from_slice(&flags.to_le_bytes());
+            settings_bufs[i][0x08..0x0C].copy_from_slice(&hash.to_le_bytes());
+            settings_bufs[i][0x0C..0x10].copy_from_slice(&order.to_le_bytes());
+            settings_bufs[i][0x3C..0x40].copy_from_slice(&tracks.to_le_bytes());
+            let set_ptr = settings_bufs[i].as_ptr() as usize;
+            station_bufs[i][0x360..0x368].copy_from_slice(&set_ptr.to_le_bytes());
+            let st_ptr = station_bufs[i].as_ptr() as usize;
+            mgr_buf[0x40 + i * 8..0x48 + i * 8].copy_from_slice(&st_ptr.to_le_bytes());
+        }
+        mgr_buf[0x840..0x844].copy_from_slice(&24i32.to_le_bytes());
+        mgr_buf[0x964..0x968].copy_from_slice(&22i32.to_le_bytes());
+        let mgr_ptr = mgr_buf.as_ptr() as usize;
+        data_img[mgr_ptr_rva..mgr_ptr_rva + 8].copy_from_slice(&mgr_ptr.to_le_bytes());
+
+        let resolved = ResolvedGlobals {
+            game_base: data_img.as_ptr() as usize,
+            image_size: data_img.len(),
+            radio_init_class_rva: 0,
+            radio_mgr_init_rva: 0,
+            radio_submix_init_rva: 0,
+            radio_stations_fmt_rva: 0,
+            radio_mgr_ptr_rva: mgr_ptr_rva as u32,
+            submix_reg_rva: 0,
+            mixer_device_ptr_rva: 0,
+            radio_m_fmt_rva: 0,
+        };
+
+        let mut station_hook = StationTableHook::new(Some(resolved.clone()));
+        let activated = station_hook
+            .activate_custom_slots(&resolved, 2)
+            .expect("activate 2 custom slots");
+
+        // Tune hardware slot 0 to stock music station 0 (hash 0x2222_3333).
+        let stock_st0_ptr = station_bufs[0].as_ptr() as usize;
+        mgr_buf[0x980..0x988].copy_from_slice(&stock_st0_ptr.to_le_bytes());
+
+        let hud = HudMetadataHook::install(base, image_size).expect("install hud hook");
+        hud.set_cjk_supported(true);
+        let stock_skip = StockSkipController::from_raw_fns(
+            mock_add,
+            mock_seek,
+            mock_get_track,
+            mock_dur,
+            mock_pos,
+        );
+
+        let (mut ctrl, _consumers) = RuntimeController::new(&cfg_path);
+        let mut watcher = ConfigWatcher::new(cfg_path.clone());
+        ctrl.attach_hud(hud, &activated);
+        ctrl.hud.as_ref().unwrap().bind_slot_hashes(
+            0,
+            0x914C_61B6,
+            Some(0x1111_2222),
+            Some(0x3333_4444),
+        );
+
+        let get_string_fn: unsafe extern "C" fn(*mut u8, u8) -> *const c_char =
+            unsafe { core::mem::transmute(base + fn_rva) };
+        let fallback = b"Stock\0";
+        let mut loc_st0 = FakeLocString {
+            _pad0: [0; 0x10],
+            cached_utf8: fallback.as_ptr().cast(),
+            _pad1: [0; 0x10],
+            hash: 0x914C_61B6,
+            _pad2: [0; 3],
+            flags: 0,
+        };
+        let mut loc_title0 = FakeLocString {
+            _pad0: [0; 0x10],
+            cached_utf8: fallback.as_ptr().cast(),
+            _pad1: [0; 0x10],
+            hash: 0x1111_2222,
+            _pad2: [0; 3],
+            flags: 0,
+        };
+        let mut loc_artist0 = FakeLocString {
+            _pad0: [0; 0x10],
+            cached_utf8: fallback.as_ptr().cast(),
+            _pad1: [0; 0x10],
+            hash: 0x3333_4444,
+            _pad2: [0; 3],
+            flags: 0,
+        };
+        let read_loc = |obj: &mut FakeLocString| -> String {
+            unsafe {
+                CStr::from_ptr(get_string_fn((obj as *mut FakeLocString).cast(), 0))
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+
+        assert_eq!(read_loc(&mut loc_st0), "Night Drive");
+        assert_eq!(read_loc(&mut loc_title0), "First Song");
+        assert_eq!(read_loc(&mut loc_artist0), "Artist A");
+        assert_eq!(ctrl.hud.as_ref().unwrap().cached_cover_generation(0), 1);
+        assert_eq!(ctrl.hud.as_ref().unwrap().cached_cover_generation(1), 1);
+
+        // When active_slot is None (tuned to stock music), NextTrack/PrevTrack dispatch to StockSkipController
+        // WITHOUT advancing custom slot 0.
+        assert!(!ctrl.dispatch_runtime_action(
+            RadioAction::NextTrack,
+            None,
+            &mut watcher,
+            &station_hook,
+            Some(&stock_skip),
+        ));
+        assert_eq!(NEXT_CALLS.load(Ordering::SeqCst), 1);
+        assert!((f64::from_bits(LAST_DELTA_BITS.load(Ordering::SeqCst)) - 300.0).abs() < 1e-6);
+        assert_eq!(ctrl.last_loaded[0], Some(track0_a.clone()));
+
+        assert!(!ctrl.dispatch_runtime_action(
+            RadioAction::PrevTrack,
+            None,
+            &mut watcher,
+            &station_hook,
+            Some(&stock_skip),
+        ));
+        assert_eq!(SEEK_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(ctrl.last_loaded[0], Some(track0_a));
+
+        // Talk station (0xCBCA_9AA8) in hw slot 0 ignores NextTrack/PrevTrack without calling stock mocks.
+        settings_bufs[0][0x08..0x0C].copy_from_slice(&0xCBCA_9AA8u32.to_le_bytes());
+        assert!(!ctrl.dispatch_runtime_action(
+            RadioAction::NextTrack,
+            None,
+            &mut watcher,
+            &station_hook,
+            Some(&stock_skip),
+        ));
+        assert_eq!(NEXT_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(SEEK_CALLS.load(Ordering::SeqCst), 1);
+
+        // When tuned to custom slot 0, NextTrack advances custom slot 0 and updates HUD title/artist.
+        assert!(!ctrl.dispatch_runtime_action(
+            RadioAction::NextTrack,
+            Some(0),
+            &mut watcher,
+            &station_hook,
+            Some(&stock_skip),
+        ));
+        assert_eq!(ctrl.last_loaded[0], Some(track0_b));
+        assert_eq!(read_loc(&mut loc_title0), "Second Song");
+        assert_eq!(read_loc(&mut loc_artist0), "Artist B");
+        assert_eq!(NEXT_CALLS.load(Ordering::SeqCst), 1);
+
+        // PauseResume shows [Paused] banner and clears it when resumed.
+        assert!(!ctrl.dispatch_runtime_action(
+            RadioAction::PauseResume,
+            Some(0),
+            &mut watcher,
+            &station_hook,
+            Some(&stock_skip),
+        ));
+        assert_eq!(read_loc(&mut loc_artist0), "[Paused] Artist B");
+        assert!(!ctrl.dispatch_runtime_action(
+            RadioAction::PauseResume,
+            Some(0),
+            &mut watcher,
+            &station_hook,
+            Some(&stock_skip),
+        ));
+        assert_eq!(read_loc(&mut loc_artist0), "Artist B");
+
+        // CycleMode flashes mode_banner_tag(mode) on artist field.
+        assert!(!ctrl.dispatch_runtime_action(
+            RadioAction::CycleMode,
+            Some(0),
+            &mut watcher,
+            &station_hook,
+            Some(&stock_skip),
+        ));
+        assert_eq!(read_loc(&mut loc_artist0), "[随机] Artist B");
+
+        // Bank switch updates HUD station name, track title & increments cover generation.
+        assert!(!ctrl.dispatch_runtime_action(
+            RadioAction::NextBank,
+            Some(0),
+            &mut watcher,
+            &station_hook,
+            Some(&stock_skip),
+        ));
+        assert_eq!(read_loc(&mut loc_st0), "Bank Two FM");
+        assert_eq!(read_loc(&mut loc_title0), "Bank Two");
+        assert_eq!(ctrl.hud.as_ref().unwrap().cached_cover_generation(0), 2);
+
+        // HotReload flashes RELOAD_BANNER_TAG and increments cover generation.
+        assert!(!ctrl.dispatch_runtime_action(
+            RadioAction::HotReload,
+            Some(0),
+            &mut watcher,
+            &station_hook,
+            Some(&stock_skip),
+        ));
+        assert_eq!(read_loc(&mut loc_artist0), "[已重载] Artist D");
+        assert_eq!(ctrl.hud.as_ref().unwrap().cached_cover_generation(0), 3);
+
+        drop(ctrl);
+        activated.restore();
+        unsafe {
+            VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE);
+        }
     }
 }

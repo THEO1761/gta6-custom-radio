@@ -1222,7 +1222,7 @@ impl RadioManagerApp {
                         });
                     });
                     ui.label(
-                        RichText::new("手柄组合键用 + 连接（如 LB+DpadRight）；键盘多个快捷键用英文逗号分隔（如 Ctrl+], MediaNext）")
+                        RichText::new("手柄组合键用 + 连接（如 DpadLeft+RB）；键盘多个快捷键用英文逗号分隔（如 Ctrl+], MediaNext）")
                             .size(12.0)
                             .color(TEXT_MUTED),
                     );

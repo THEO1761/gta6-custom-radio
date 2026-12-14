@@ -12,21 +12,38 @@ fn test_default_bindings_avoid_worldsmith_and_native_conflicts() {
     let cfg = ControlsConfig::default();
     let bindings = InputBindings::from_config(&cfg);
 
-    // Must never bind RB+DpadLeft (WorldSmith Trainer VI), solo DpadLeft, solo Q, or solo Tab.
-    assert!(!bindings.has_pad_chord(pad_bits::RB | pad_bits::DPAD_LEFT));
+    // Must never bind solo DpadLeft, solo RB, LB weapon-wheel chords, solo Q, or solo Tab.
     assert!(!bindings.has_pad_chord(pad_bits::DPAD_LEFT));
+    assert!(!bindings.has_pad_chord(pad_bits::RB));
+    assert!(!bindings.has_pad_chord(pad_bits::LB | pad_bits::DPAD_RIGHT));
+    assert!(!bindings.has_pad_chord(pad_bits::LB | pad_bits::DPAD_LEFT));
+    assert!(!bindings.has_pad_chord(pad_bits::LB | pad_bits::DPAD_DOWN));
+    assert!(!bindings.has_pad_chord(pad_bits::LB | pad_bits::DPAD_UP));
     assert!(!bindings.has_key_chord(&[VK_Q]));
     assert!(!bindings.has_key_chord(&[VK_TAB]));
 
-    // Also verify via detector that those inputs produce no RadioAction.
+    // Default DpadLeft-gated chords are all bound.
+    assert!(bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::RB));
+    assert!(bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::X));
+    assert!(bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::Y));
+    assert!(bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::RS));
+    assert!(bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::RB | pad_bits::Y));
+    assert!(bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::X | pad_bits::Y));
+    assert!(bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::VIEW));
+
+    // Also verify via detector that conflict inputs produce no RadioAction, while holding DpadLeft + RB skips.
     let mut detector = ChordDetector::new(bindings);
     assert_eq!(
-        detector.poll(pad_bits::RB | pad_bits::DPAD_LEFT, &[], true, 100),
+        detector.poll(pad_bits::LB | pad_bits::DPAD_RIGHT, &[], true, 100),
         None
     );
     assert_eq!(detector.poll(0, &[], true, 300), None);
     assert_eq!(detector.poll(pad_bits::DPAD_LEFT, &[], true, 500), None);
-    assert_eq!(detector.poll(0, &[], true, 700), None);
+    assert_eq!(
+        detector.poll(pad_bits::DPAD_LEFT | pad_bits::RB, &[], true, 600),
+        Some(RadioAction::NextTrack)
+    );
+    assert_eq!(detector.poll(0, &[], true, 750), None);
     assert_eq!(detector.poll(0, &[VK_Q], true, 900), None);
     assert_eq!(detector.poll(0, &[], true, 1100), None);
     assert_eq!(detector.poll(0, &[VK_TAB], true, 1300), None);
@@ -37,15 +54,24 @@ fn test_overlapping_chord_prefers_bank_switch() {
     let bindings = InputBindings::from_config(&ControlsConfig::default());
     let mut detector = ChordDetector::new(bindings);
 
-    // LB+RB+DpadRight must match NextBank (3-button chord), NOT NextTrack (LB+DpadRight).
+    // DpadLeft+RB+Y must match NextBank (3-button chord), NOT NextTrack (DpadLeft+RB) or PauseResume (DpadLeft+Y).
     let action = detector.poll(
-        pad_bits::LB | pad_bits::RB | pad_bits::DPAD_RIGHT,
+        pad_bits::DPAD_LEFT | pad_bits::RB | pad_bits::Y,
         &[],
         true,
         1000,
     );
     assert_eq!(action, Some(RadioAction::NextBank));
-    assert!(detector.should_suppress_dpad());
+    assert!(!detector.should_suppress_dpad());
+
+    assert_eq!(detector.poll(0, &[], true, 1200), None);
+    let prev_bank = detector.poll(
+        pad_bits::DPAD_LEFT | pad_bits::X | pad_bits::Y,
+        &[],
+        true,
+        1400,
+    );
+    assert_eq!(prev_bank, Some(RadioAction::PrevBank));
 }
 
 #[test]
@@ -55,36 +81,35 @@ fn test_debounce_blocks_rapid_repeat() {
 
     // Initial press at 1000 ms emits NextTrack.
     assert_eq!(
-        detector.poll(pad_bits::LB | pad_bits::DPAD_RIGHT, &[], true, 1000),
+        detector.poll(pad_bits::DPAD_LEFT | pad_bits::RB, &[], true, 1000),
         Some(RadioAction::NextTrack)
     );
     // Holding steady across ticks never re-fires.
     assert_eq!(
-        detector.poll(pad_bits::LB | pad_bits::DPAD_RIGHT, &[], true, 1020),
+        detector.poll(pad_bits::DPAD_LEFT | pad_bits::RB, &[], true, 1020),
         None
     );
     assert_eq!(
-        detector.poll(pad_bits::LB | pad_bits::DPAD_RIGHT, &[], true, 1250),
+        detector.poll(pad_bits::DPAD_LEFT | pad_bits::RB, &[], true, 1250),
         None
     );
 
-    // Release and rapid re-press at 1080 ms (< 150 ms from 1000 ms) is debounced.
-    // Test rapid re-press after release starting from a fresh detector at 1000 -> 1050 -> 1080.
+    // Release RB (while holding DpadLeft) and rapid re-press at 1080 ms (< 150 ms from 1000 ms) is debounced.
     let mut detector = ChordDetector::new(InputBindings::from_config(&ControlsConfig::default()));
     assert_eq!(
-        detector.poll(pad_bits::LB | pad_bits::DPAD_RIGHT, &[], true, 1000),
+        detector.poll(pad_bits::DPAD_LEFT | pad_bits::RB, &[], true, 1000),
         Some(RadioAction::NextTrack)
     );
-    assert_eq!(detector.poll(0, &[], true, 1040), None);
+    assert_eq!(detector.poll(pad_bits::DPAD_LEFT, &[], true, 1040), None);
     assert_eq!(
-        detector.poll(pad_bits::LB | pad_bits::DPAD_RIGHT, &[], true, 1080),
+        detector.poll(pad_bits::DPAD_LEFT | pad_bits::RB, &[], true, 1080),
         None
     );
 
     // Release and press at 1200 ms (>= 150 ms from 1000 ms) fires again.
-    assert_eq!(detector.poll(0, &[], true, 1150), None);
+    assert_eq!(detector.poll(pad_bits::DPAD_LEFT, &[], true, 1150), None);
     assert_eq!(
-        detector.poll(pad_bits::LB | pad_bits::DPAD_RIGHT, &[], true, 1200),
+        detector.poll(pad_bits::DPAD_LEFT | pad_bits::RB, &[], true, 1200),
         Some(RadioAction::NextTrack)
     );
 }
@@ -113,6 +138,8 @@ fn test_global_media_key_option_and_dpad_suppression_flag() {
     // When global_media_keys = false, unfocused MediaNext returns None.
     let mut cfg = ControlsConfig {
         global_media_keys: false,
+        next_track_pad: "LB+DpadRight".to_owned(),
+        prev_track_pad: "LB+DpadLeft".to_owned(),
         ..ControlsConfig::default()
     };
     let mut detector_disabled = ChordDetector::new(InputBindings::from_config(&cfg));
@@ -129,7 +156,7 @@ fn test_global_media_key_option_and_dpad_suppression_flag() {
         Some(RadioAction::NextTrack)
     );
 
-    // While LB + matched D-pad chord is held, should_suppress_dpad() is true, clearing on release.
+    // Custom LB + D-pad bindings remain 100% supported and set should_suppress_dpad() on match.
     assert!(!detector_enabled.should_suppress_dpad());
     assert_eq!(
         detector_enabled.poll(pad_bits::LB | pad_bits::DPAD_LEFT, &[], true, 1200),
@@ -150,10 +177,10 @@ fn test_chord_release_and_non_dpad_suppression_and_longest_key_chord() {
     let bindings = InputBindings::from_config(&ControlsConfig::default());
     let mut detector = ChordDetector::new(bindings);
 
-    // LB+RB+DpadRight emits NextBank, then releasing RB alone (after >150 ms) must not ghost-trigger NextTrack.
+    // DpadLeft+RB+Y emits NextBank, then releasing Y alone (after >150 ms) must not ghost-trigger NextTrack.
     assert_eq!(
         detector.poll(
-            pad_bits::LB | pad_bits::RB | pad_bits::DPAD_RIGHT,
+            pad_bits::DPAD_LEFT | pad_bits::RB | pad_bits::Y,
             &[],
             true,
             1000
@@ -161,18 +188,36 @@ fn test_chord_release_and_non_dpad_suppression_and_longest_key_chord() {
         Some(RadioAction::NextBank)
     );
     assert_eq!(
-        detector.poll(pad_bits::LB | pad_bits::DPAD_RIGHT, &[], true, 1200),
+        detector.poll(pad_bits::DPAD_LEFT | pad_bits::RB, &[], true, 1200),
         None
     );
     assert_eq!(detector.poll(0, &[], true, 1250), None);
 
-    // LB+View emits HotReload and does not suppress D-pad.
+    // DpadLeft+View emits HotReload and leaves D-pad unsuppressed.
     assert_eq!(
-        detector.poll(pad_bits::LB | pad_bits::VIEW, &[], true, 1400),
+        detector.poll(pad_bits::DPAD_LEFT | pad_bits::VIEW, &[], true, 1400),
         Some(RadioAction::HotReload)
     );
     assert!(!detector.should_suppress_dpad());
     assert_eq!(detector.poll(0, &[], true, 1450), None);
+
+    // Case-insensitive token parsing supports mixed-case DpadLeft / RB / X / Y / RS / View and LB+Dpad*.
+    let custom_cfg = ControlsConfig {
+        next_track_pad: "dpadleft+rb".to_owned(),
+        prev_track_pad: "DPAD_LEFT+x".to_owned(),
+        pause_pad: "DpadLeft+y".to_owned(),
+        cycle_mode_pad: "dpadleft+rs".to_owned(),
+        hot_reload_pad: "dpadleft+view".to_owned(),
+        next_bank_pad: "lb+rb+dpadright".to_owned(),
+        ..ControlsConfig::default()
+    };
+    let custom_bindings = InputBindings::from_config(&custom_cfg);
+    assert!(custom_bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::RB));
+    assert!(custom_bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::X));
+    assert!(custom_bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::Y));
+    assert!(custom_bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::RS));
+    assert!(custom_bindings.has_pad_chord(pad_bits::DPAD_LEFT | pad_bits::VIEW));
+    assert!(custom_bindings.has_pad_chord(pad_bits::LB | pad_bits::RB | pad_bits::DPAD_RIGHT));
 
     // Ctrl+Alt+] (3 keys) shadows Ctrl+] (2 keys) and emits NextBank.
     const VK_MENU: u16 = 0x12;

@@ -381,6 +381,35 @@ pub(crate) struct MatchedSignature<'a> {
     pub bytes: &'a [u8],
 }
 
+pub(crate) fn module_from_memory(
+    module_base: usize,
+    module_size: usize,
+) -> Result<MappedGameModule, String> {
+    if module_base < 0x1_0000 || module_size < 0x1000 {
+        return Err("invalid module base or image size".to_owned());
+    }
+
+    let header_probe_len = module_size.min(0x1_0000);
+    let header_spans = readable_spans(module_base, header_probe_len);
+    let Some(&(hdr_start, hdr_len)) = header_spans.first() else {
+        return Err("module header is not readable memory".to_owned());
+    };
+    if hdr_start != module_base || hdr_len < 0x40 {
+        return Err("module PE64 header is truncated or unreadable".to_owned());
+    }
+
+    // SAFETY: `readable_spans` verified `[module_base, module_base + hdr_len)` is committed readable.
+    let header_slice = unsafe { core::slice::from_raw_parts(module_base as *const u8, hdr_len) };
+    let sections = parse_pe64_sections(header_slice)
+        .ok_or_else(|| "invalid PE64 header or section table".to_owned())?;
+
+    Ok(MappedGameModule {
+        base: module_base,
+        image_size: module_size,
+        sections,
+    })
+}
+
 pub(crate) fn text_readable_spans(
     module: &MappedGameModule,
 ) -> Result<Vec<(usize, usize)>, String> {

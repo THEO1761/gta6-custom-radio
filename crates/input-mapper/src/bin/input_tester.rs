@@ -14,7 +14,7 @@ fn main() {
     let (tx, rx) = mpsc::channel();
 
     println!("input_tester active (default ControlsConfig, focus_policy: AlwaysFocused).");
-    println!("Gamepad: LB+DpadRight/Left/Down/Up, LB+RB+DpadRight/Left, LB+View");
+    println!("Gamepad: DpadLeft+RB/X/Y/RS, DpadLeft+RB+Y, DpadLeft+X+Y, DpadLeft+View");
     println!("Keyboard (AlwaysFocused): Ctrl+]/[/\\, Ctrl+Shift+L/R/M, Ctrl+Alt+]/[, Media keys");
     println!("Press Ctrl+C to exit.");
 

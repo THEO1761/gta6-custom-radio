@@ -702,6 +702,53 @@ impl StationTableHook {
         (raw >= 0).then_some(raw as usize)
     }
 
+    /// Returns `(audRadioStation_ptr, station_name_hash)` for the first non-null active hardware
+    /// radio slot (`mgr + 0x980`) using safe `VirtualQuery` range checks.
+    pub fn active_tuned_station_info(&self) -> Option<(usize, u32)> {
+        let mgr_ptr = self
+            .activated
+            .as_ref()
+            .map(|a| a.mgr_ptr)
+            .filter(|&p| p >= 0x1_0000)
+            .or_else(|| {
+                let globals = self.globals.as_ref()?;
+                let mgr_ptr_addr = globals
+                    .game_base
+                    .checked_add(globals.radio_mgr_ptr_rva as usize)?;
+                read_copy::<usize>(mgr_ptr_addr).filter(|&p| p >= 0x1_0000)
+            })?;
+
+        let base = mgr_ptr.checked_add(MGR_HW_SLOTS_OFFSET)?;
+        if !is_readable_range(base, SUBMIX_SLOT_COUNT * MGR_HW_SLOT_STRIDE) {
+            return None;
+        }
+
+        for hw_slot in 0..SUBMIX_SLOT_COUNT {
+            let entry_addr = base + hw_slot * MGR_HW_SLOT_STRIDE;
+            // SAFETY: `is_readable_range` verified all `8 * 0x10` bytes are committed readable memory.
+            let station_ptr = unsafe { core::ptr::read_unaligned(entry_addr as *const usize) };
+            if station_ptr < 0x1_0000 {
+                continue;
+            }
+            let Some(settings_ptr) = station_ptr
+                .checked_add(STATION_SETTINGS_OFFSET)
+                .and_then(read_copy::<usize>)
+                .filter(|&p| p >= 0x1_0000)
+            else {
+                continue;
+            };
+            let Some(name_hash) = settings_ptr
+                .checked_add(SETTINGS_HASH_OFFSET)
+                .and_then(read_copy::<u32>)
+            else {
+                continue;
+            };
+            return Some((station_ptr, name_hash));
+        }
+
+        None
+    }
+
     /// Maps a native station hash to a custom slot index (`None` when no custom slots are bound).
     pub fn is_custom_station_hash(&self, hash: u32) -> Option<usize> {
         self.activated

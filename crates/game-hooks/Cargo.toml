@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+input-mapper = { path = "../input-mapper" }
 minhook = "0.8"
 radio-core = { path = "../radio-core" }
 windows-sys = { version = "0.101.0", features = [
