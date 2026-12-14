@@ -657,15 +657,58 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             let has_ctext = hud.has_ctext_hook();
             let has_track_hashes = hud.has_track_hash_hooks();
             let has_inner_track = hud.has_inner_track_hash_hooks();
+            let has_station_ui = hud.has_station_ui_info_hook();
+            let has_text_probe = hud.has_locked_text_lookup();
             let cjk_enabled = game_hooks::detect_system_cjk_support();
+            let ui_entries = StationTableHook::snapshot_station_ui_entries(activated.mgr_ptr);
+            let ui_report = hud.configure_station_ui_entries(&ui_entries);
             ctrl.attach_hud(hud, &activated);
             log_line(
                 LogLevel::Info,
                 &format!(
-                    "installed native HUD metadata hooks (GetString=true, Resolve={has_resolve}, CText_GetByHash={has_ctext}, track_outer={has_track_hashes}, track_inner={has_inner_track}, cjk={cjk_enabled}, {} slot(s) bound)",
+                    "installed native HUD metadata hooks (GetString=true, Resolve={has_resolve}, CText_GetByHash={has_ctext}, track_outer={has_track_hashes}, track_inner={has_inner_track}, station_ui={has_station_ui}, text_probe={has_text_probe}, ui_entries={}, ui_name_field={:?}, modal_f04=0x{:08x}, cjk={cjk_enabled}, {} slot(s) bound)",
+                    ui_report.rows.len(),
+                    ui_report.detected_name_field,
+                    ui_report.modal_field_04,
                     activated.slots.len()
                 ),
             );
+            for (idx, row) in ui_report.rows.iter().take(32).enumerate() {
+                let mut notes = Vec::new();
+                if let Some(t) = &row.field_00_text {
+                    notes.push(format!("f00={t:?}"));
+                }
+                if let Some(t) = &row.field_04_text {
+                    notes.push(format!("f04={t:?}"));
+                }
+                if let Some(s) = &row.field_08_cstr {
+                    notes.push(format!("f08_str={s:?}"));
+                }
+                if let Some(t) = &row.field_08_cstr_text {
+                    notes.push(format!("f08_gxt={t:?}"));
+                }
+                if let Some(t) = &row.field_08_lo_text {
+                    notes.push(format!("f08lo={t:?}"));
+                }
+                if let Some(t) = &row.field_08_hi_text {
+                    notes.push(format!("f08hi={t:?}"));
+                }
+                if let Some(t) = &row.field_10_text {
+                    notes.push(format!("f10={t:?}"));
+                }
+                let e = row.entry;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "station_ui[{idx}] hash=0x{:08x} f04=0x{:08x} f08=0x{:016x} f10=0x{:08x} {}",
+                        e.station_hash,
+                        e.field_04,
+                        e.field_08,
+                        e.field_10,
+                        notes.join(" ")
+                    ),
+                );
+            }
         }
         Err(err) => {
             log_line(
@@ -733,6 +776,8 @@ pub fn run_mod_runtime(config_path: PathBuf) {
     let mut logged_first_ctext_hit = false;
     let mut logged_first_track_inner_hit = false;
     let mut logged_first_track_outer_hit = false;
+    let mut logged_first_station_ui_hit = false;
+    let mut logged_first_station_text_hit = false;
 
     loop {
         let raw_mapping = hook.poll_active_hardware_slots(activated.mgr_ptr, &activated);
@@ -837,6 +882,26 @@ pub fn run_mod_runtime(config_path: PathBuf) {
                     &format!(
                         "HUD outer track title/artist override active (hits={})",
                         hits.track_outer_hits
+                    ),
+                );
+            }
+            if !logged_first_station_ui_hit && hits.station_ui_info_hits > 0 {
+                logged_first_station_ui_hit = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "HUD GetStationUiInfo override active (hits={})",
+                        hits.station_ui_info_hits
+                    ),
+                );
+            }
+            if !logged_first_station_text_hit && hits.station_text_hits > 0 {
+                logged_first_station_text_hit = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "HUD station display-name text override active (hits={})",
+                        hits.station_text_hits
                     ),
                 );
             }

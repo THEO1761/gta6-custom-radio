@@ -11,12 +11,16 @@ static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 use game_hooks::audio_hook::HookError;
 use game_hooks::hud_hook::{
     detect_system_cjk_support, format_artist_with_banner, is_cjk_code_page, is_cjk_lang_id,
-    mode_banner_tag, monotonic_now_ms, sanitize_for_locale, HudMetadataHook, BANNER_DURATION_MS,
-    CUSTOM_ARTIST_HASHES, CUSTOM_TITLE_HASHES, RELOAD_BANNER_TAG, SIG_CALL_GET_TRACK_ARTIST_HASH,
-    SIG_CALL_GET_TRACK_TITLE_HASH, SIG_CTEXT_GET_BY_HASH, SIG_LOCALISED_STRING_GET,
-    SIG_LOCALISED_STRING_RESOLVE,
+    mode_banner_tag, monotonic_now_ms, probe_station_ui_entries_with, sanitize_for_locale,
+    HudMetadataHook, StationUiNameField, StationUiProbeReport, BANNER_DURATION_MS,
+    CUSTOM_ARTIST_HASHES, CUSTOM_STATION_HASHES, CUSTOM_TITLE_HASHES, RELOAD_BANNER_TAG,
+    SIG_CALL_GET_STATION_UI_INFO, SIG_CALL_GET_TRACK_ARTIST_HASH, SIG_CALL_GET_TRACK_TITLE_HASH,
+    SIG_CTEXT_GET_BY_HASH, SIG_GET_TEXT_BY_HASH_LOCKED, SIG_LOCALISED_STRING_GET,
+    SIG_LOCALISED_STRING_RESOLVE, STATION_UI_NOT_FOUND_SENTINEL,
 };
 use game_hooks::sigscan::{count_matches, parse_pe64_sections, scan_bytes};
+use game_hooks::stations::StationUiEntry;
+use game_hooks::stock_skip::joaat_lower;
 use radio_core::config::{PlaybackMode, StationConfig};
 use radio_core::cover::{load_or_generate_cover, CoverImage, COVER_SIZE};
 use radio_core::metadata::TrackMeta;
@@ -253,6 +257,34 @@ fn test_localised_string_get_signature_unique_in_local_binary() {
     assert_eq!(
         (artist_call_rva as i64 + 5 + artist_rel as i64) as u64,
         0x04C0_BD00
+    );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_CALL_GET_STATION_UI_INFO),
+        1,
+        "SIG_CALL_GET_STATION_UI_INFO must match exactly once in .text"
+    );
+    let ui_call_off =
+        scan_bytes(&text_bytes, &SIG_CALL_GET_STATION_UI_INFO).expect("station ui call missing");
+    let ui_call_rva = text.virtual_address as u64 + ui_call_off as u64;
+    assert_eq!(ui_call_rva, 0x04BF_4A17);
+    let ui_rel = i32::from_le_bytes(
+        text_bytes[ui_call_off + 1..ui_call_off + 5]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!((ui_call_rva as i64 + 5 + ui_rel as i64) as u64, 0x04C0_7E20);
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_GET_TEXT_BY_HASH_LOCKED),
+        1,
+        "SIG_GET_TEXT_BY_HASH_LOCKED must match exactly once in .text"
+    );
+    let text_locked_off =
+        scan_bytes(&text_bytes, &SIG_GET_TEXT_BY_HASH_LOCKED).expect("locked text lookup missing");
+    assert_eq!(
+        text.virtual_address as u64 + text_locked_off as u64,
+        0x010F_BF80
     );
 }
 
@@ -1145,6 +1177,306 @@ fn test_minhook_detour_ctext_and_track_title_artist_hashes() {
     assert_eq!(hits.ctext_hits, 3);
     assert_eq!(hits.track_inner_hits, 4);
     assert_eq!(hits.track_outer_hits, 2);
+
+    drop(hook);
+    unsafe {
+        VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE);
+    }
+}
+
+#[test]
+fn test_probe_station_ui_entries_auto_detects_name_field_and_modal_defaults() {
+    assert_eq!(core::mem::size_of::<StationUiEntry>(), 24);
+
+    // Case 1: field_04 holds the GXT2 display name hash (even if station_hash also matches, field_04 wins tie)
+    let entries_f04 = [
+        StationUiEntry {
+            station_hash: 0xF399_2334,
+            field_04: 0x1111_0001,
+            field_08: 0,
+            field_10: 0x9999_0001,
+            pad_14: 0,
+        },
+        StationUiEntry {
+            station_hash: 0x914C_61B6,
+            field_04: 0x1111_0002,
+            field_08: 0,
+            field_10: 0x9999_0002,
+            pad_14: 0,
+        },
+    ];
+    let rep_f04 = probe_station_ui_entries_with(
+        &entries_f04,
+        |h| match h {
+            0xF399_2334 | 0x1111_0001 => Some("非洲乐行FM".to_owned()),
+            0x914C_61B6 | 0x1111_0002 => Some("THE VAULT".to_owned()),
+            _ => None,
+        },
+        |_| None,
+    );
+    assert_eq!(rep_f04.detected_name_field, StationUiNameField::Field04);
+    assert_eq!(rep_f04.modal_field_04, 0);
+
+    // Case 2: field_10 holds the GXT2 display name hash while field_04 shares a common modal hash
+    let entries_f10 = [
+        StationUiEntry {
+            station_hash: 0xF399_2334,
+            field_04: 0xABCD_1234,
+            field_08: 0,
+            field_10: 0x2222_0001,
+            pad_14: 0,
+        },
+        StationUiEntry {
+            station_hash: 0x914C_61B6,
+            field_04: 0xABCD_1234,
+            field_08: 0,
+            field_10: 0x2222_0002,
+            pad_14: 0,
+        },
+    ];
+    let rep_f10 = probe_station_ui_entries_with(
+        &entries_f10,
+        |h| match h {
+            0x2222_0001 => Some("非洲乐行FM".to_owned()),
+            0x2222_0002 => Some("THE VAULT".to_owned()),
+            _ => None,
+        },
+        |_| None,
+    );
+    assert_eq!(rep_f10.detected_name_field, StationUiNameField::Field10);
+    assert_eq!(rep_f10.modal_field_04, 0xABCD_1234);
+
+    // Case 3: field_08 is a C-string GXT2 label key
+    let entries_cstr = [
+        StationUiEntry {
+            station_hash: 0xF399_2334,
+            field_04: 0x5555_5555,
+            field_08: 1,
+            field_10: 0,
+            pad_14: 0,
+        },
+        StationUiEntry {
+            station_hash: 0x914C_61B6,
+            field_04: 0x5555_5555,
+            field_08: 2,
+            field_10: 0,
+            pad_14: 0,
+        },
+    ];
+    let rep_key = probe_station_ui_entries_with(
+        &entries_cstr,
+        |h| {
+            if h == joaat_lower("RADIO_AFRO_BANK") {
+                Some("非洲乐行FM".to_owned())
+            } else if h == joaat_lower("RADIO_THE_VAULT") {
+                Some("THE VAULT".to_owned())
+            } else {
+                None
+            }
+        },
+        |v| match v {
+            1 => Some("RADIO_AFRO_BANK".to_owned()),
+            2 => Some("RADIO_THE_VAULT".to_owned()),
+            _ => None,
+        },
+    );
+    assert_eq!(
+        rep_key.detected_name_field,
+        StationUiNameField::Field08CstrKey
+    );
+
+    // Case 4: field_08 is raw display text not present in GXT2
+    let rep_raw = probe_station_ui_entries_with(
+        &entries_cstr,
+        |_| None,
+        |v| match v {
+            1 => Some("Afro Bank FM".to_owned()),
+            2 => Some("The Vault".to_owned()),
+            _ => None,
+        },
+    );
+    assert_eq!(
+        rep_raw.detected_name_field,
+        StationUiNameField::Field08CstrRaw
+    );
+
+    // Case 5: nothing matches -> None
+    let rep_none = probe_station_ui_entries_with(&entries_f04, |_| None, |_| None);
+    assert_eq!(rep_none.detected_name_field, StationUiNameField::None);
+}
+
+#[test]
+fn test_minhook_get_station_ui_info_detour_overrides_custom_station_and_preserves_stock_and_pad14()
+{
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+    };
+
+    let _serial = HOOK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let image_size = 0x5000usize;
+    let pe_template =
+        build_synthetic_pe64_image(image_size, &[(b".text\0\0\0", 0x1000, 0x3000, 0x6000_0020)]);
+    let base = unsafe {
+        VirtualAlloc(
+            core::ptr::null(),
+            image_size,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_EXECUTE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(base, 0);
+
+    let get_str_rva = 0x1200usize;
+    let ctext_rva = 0x1400usize;
+    let ui_call_rva = 0x1600usize;
+    let ui_fn_rva = 0x1800usize;
+
+    unsafe {
+        let code = core::slice::from_raw_parts_mut(base as *mut u8, image_size);
+        code.copy_from_slice(&pe_template);
+
+        // Required SIG_LOCALISED_STRING_GET stub
+        code[get_str_rva..get_str_rva + SIG_LOCALISED_STRING_GET.bytes.len()]
+            .copy_from_slice(SIG_LOCALISED_STRING_GET.bytes);
+        let helper_rva = get_str_rva + 0x80;
+        let rel = (helper_rva as isize) - ((get_str_rva + 0x10) as isize);
+        code[get_str_rva + 0x0C..get_str_rva + 0x10].copy_from_slice(&(rel as i32).to_le_bytes());
+        code[helper_rva] = 0xC3;
+
+        // SIG_CTEXT_GET_BY_HASH stub returning NULL
+        code[ctext_rva..ctext_rva + SIG_CTEXT_GET_BY_HASH.bytes.len()]
+            .copy_from_slice(SIG_CTEXT_GET_BY_HASH.bytes);
+        let ctext_helper_rva = ctext_rva + 0x80;
+        let c_rel = (ctext_helper_rva as isize) - ((ctext_rva + 0x11) as isize);
+        code[ctext_rva + 0x0D..ctext_rva + 0x11].copy_from_slice(&(c_rel as i32).to_le_bytes());
+        code[ctext_helper_rva..ctext_helper_rva + 3].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+        let ctext_ret = [
+            0x48, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x40, 0x5B, 0x5F, 0x5E, 0xC3,
+        ];
+        code[ctext_rva + 0x3F..ctext_rva + 0x3F + ctext_ret.len()].copy_from_slice(&ctext_ret);
+
+        // SIG_CALL_GET_STATION_UI_INFO call site pointing to `ui_fn_rva`
+        code[ui_call_rva..ui_call_rva + SIG_CALL_GET_STATION_UI_INFO.bytes.len()]
+            .copy_from_slice(SIG_CALL_GET_STATION_UI_INFO.bytes);
+        let ui_rel = (ui_fn_rva as isize) - ((ui_call_rva + 5) as isize);
+        code[ui_call_rva + 1..ui_call_rva + 5].copy_from_slice(&(ui_rel as i32).to_le_bytes());
+
+        // Synthetic `GetStationUiInfo(ecx=station_hash, rdx=out_info)` mirroring `0x02462970` not-found path:
+        // `mov dword ptr [rdx+4], 0xA4CB4487; nop*8; ret`
+        let ui_stub: [u8; 16] = [
+            0xC7, 0x42, 0x04, 0x87, 0x44, 0xCB, 0xA4, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0xC3,
+        ];
+        code[ui_fn_rva..ui_fn_rva + ui_stub.len()].copy_from_slice(&ui_stub);
+    }
+
+    let hook = HudMetadataHook::install(base, image_size).expect("install hud hook");
+    assert!(hook.has_station_ui_info_hook());
+    assert!(hook.has_ctext_hook());
+
+    hook.set_cjk_supported(true);
+    hook.bind_slot_hashes(
+        0,
+        0x8F99_89F8,
+        Some(CUSTOM_TITLE_HASHES[0]),
+        Some(CUSTOM_ARTIST_HASHES[0]),
+    );
+    hook.update_slot_display(
+        0,
+        "自定义电台 1",
+        &TrackMeta {
+            title: "Blinding Lights".to_owned(),
+            artist: "The Weeknd".to_owned(),
+        },
+        None,
+    );
+
+    let ui_fn: unsafe extern "C" fn(u32, *mut StationUiEntry) =
+        unsafe { core::mem::transmute(base + ui_fn_rva) };
+    let ctext_fn: unsafe extern "C" fn(*mut u64, u32, u8) -> *const c_char =
+        unsafe { core::mem::transmute(base + ctext_rva) };
+    let mut slot_key = 0u64;
+
+    // 1. Field04 mode: custom slot gets rotating CUSTOM_STATION_HASHES[0] sentinel, stock untouched, pad_14 untouched!
+    hook.apply_station_ui_probe_config(&StationUiProbeReport {
+        detected_name_field: StationUiNameField::Field04,
+        modal_field_04: 0,
+        modal_field_08_lo: 0,
+        modal_field_08_hi: 0,
+        rows: Vec::new(),
+    });
+    assert_eq!(
+        hook.detected_station_ui_name_field(),
+        StationUiNameField::Field04
+    );
+
+    let mut stock_out = StationUiEntry {
+        pad_14: 0xDEAD_BEEF,
+        ..StationUiEntry::default()
+    };
+    let mut custom_out = StationUiEntry {
+        pad_14: 0xDEAD_BEEF,
+        ..StationUiEntry::default()
+    };
+    unsafe {
+        ui_fn(0xF399_2334, &mut stock_out);
+        assert_eq!(stock_out.field_04, STATION_UI_NOT_FOUND_SENTINEL);
+        assert_eq!(stock_out.pad_14, 0xDEAD_BEEF);
+
+        ui_fn(0x8F99_89F8, &mut custom_out);
+        assert_eq!(custom_out.station_hash, 0x8F99_89F8);
+        assert_eq!(custom_out.field_04 & 0xFFFF_FF00, CUSTOM_STATION_HASHES[0]);
+        assert_eq!(custom_out.pad_14, 0xDEAD_BEEF);
+        let text_ptr = ctext_fn(&mut slot_key, custom_out.field_04, 0);
+        assert_eq!(CStr::from_ptr(text_ptr).to_str().unwrap(), "自定义电台 1");
+    }
+
+    // 2. Field10 mode: fills field_10 with sentinel and replaces 0xA4CB4487 in field_04 with modal_field_04
+    hook.apply_station_ui_probe_config(&StationUiProbeReport {
+        detected_name_field: StationUiNameField::Field10,
+        modal_field_04: 0x1234_ABCD,
+        modal_field_08_lo: 0,
+        modal_field_08_hi: 0,
+        rows: Vec::new(),
+    });
+    let mut custom_f10 = StationUiEntry {
+        pad_14: 0xCAFE_1234,
+        ..StationUiEntry::default()
+    };
+    unsafe {
+        ui_fn(0x8F99_89F8, &mut custom_f10);
+        assert_eq!(custom_f10.field_04, 0x1234_ABCD);
+        assert_eq!(custom_f10.field_10 & 0xFFFF_FF00, CUSTOM_STATION_HASHES[0]);
+        assert_eq!(custom_f10.pad_14, 0xCAFE_1234);
+        let text_ptr = ctext_fn(&mut slot_key, custom_f10.field_10, 0);
+        assert_eq!(CStr::from_ptr(text_ptr).to_str().unwrap(), "自定义电台 1");
+    }
+
+    // 3. Field08CstrKey mode: points field_08 to ASCII key whose JOAAT resolves via CText_GetByHash
+    hook.apply_station_ui_probe_config(&StationUiProbeReport {
+        detected_name_field: StationUiNameField::Field08CstrKey,
+        modal_field_04: 0,
+        modal_field_08_lo: 0,
+        modal_field_08_hi: 0,
+        rows: Vec::new(),
+    });
+    let mut custom_key = StationUiEntry::default();
+    unsafe {
+        ui_fn(0x8F99_89F8, &mut custom_key);
+        assert_eq!(custom_key.field_04, 0);
+        let key_str = CStr::from_ptr(custom_key.field_08 as usize as *const c_char)
+            .to_str()
+            .unwrap();
+        let text_ptr = ctext_fn(&mut slot_key, joaat_lower(key_str), 0);
+        assert_eq!(CStr::from_ptr(text_ptr).to_str().unwrap(), "自定义电台 1");
+    }
+
+    let hits = hook.override_hit_counts();
+    assert_eq!(hits.station_ui_info_hits, 3);
+    assert_eq!(hits.station_text_hits, 3);
 
     drop(hook);
     unsafe {

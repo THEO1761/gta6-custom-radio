@@ -13,6 +13,9 @@ const RADIO_STATIONS_FMT: &[u8] = b"RADIO_STATIONS_%02u\0";
 const RADIO_M_FMT: &[u8] = b"Radio_M_%d\0";
 
 const MAX_STATIONS_CLAMP: i32 = 128;
+const MAX_UI_ENTRIES_CLAMP: usize = 256;
+const MGR_UI_ENTRIES_OFFSET: usize = 0x08;
+const MGR_UI_COUNT_OFFSET: usize = 0x10;
 const MGR_ARRAY_OFFSET: usize = 0x40;
 const MGR_NUM_STATIONS_OFFSET: usize = 0x840;
 const MGR_NUM_VISIBLE_OFFSET: usize = 0x964;
@@ -106,6 +109,19 @@ pub struct StationInfo {
     pub ondemand: bool,
     pub protect: u32,
     pub hex64: String,
+}
+
+/// Read-only snapshot of a single native 24-byte (`0x18`) `StationUiEntry` stored at
+/// `[g_RadioStationManager + 0x08]` (count `u16` at `[g_RadioStationManager + 0x10]`),
+/// queried by `GetStationUiInfo` (`0x04C07E20` -> `0x02462970`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StationUiEntry {
+    pub station_hash: u32,
+    pub field_04: u32,
+    pub field_08: u64,
+    pub field_10: u32,
+    pub pad_14: u32,
 }
 
 /// Read-only snapshot of `g_RadioStationManager` station list.
@@ -514,6 +530,46 @@ impl StationTableHook {
             mixer_ptr,
             slots,
         })
+    }
+
+    /// Snapshots the native 24-byte `StationUiEntry` table at `[mgr + 0x08]` (count `u16` at `[mgr + 0x10]`).
+    pub fn snapshot_station_ui_entries(mgr: usize) -> Vec<StationUiEntry> {
+        if mgr < 0x1_0000 {
+            return Vec::new();
+        }
+        let Some(entries_ptr_addr) = mgr.checked_add(MGR_UI_ENTRIES_OFFSET) else {
+            return Vec::new();
+        };
+        let Some(count_addr) = mgr.checked_add(MGR_UI_COUNT_OFFSET) else {
+            return Vec::new();
+        };
+        let Some(entries_ptr) = read_copy::<usize>(entries_ptr_addr) else {
+            return Vec::new();
+        };
+        let Some(raw_count) = read_copy::<u16>(count_addr) else {
+            return Vec::new();
+        };
+        let count = (raw_count as usize).min(MAX_UI_ENTRIES_CLAMP);
+        if count == 0 || entries_ptr < 0x1_0000 {
+            return Vec::new();
+        }
+        let Some(total_bytes) = count.checked_mul(size_of::<StationUiEntry>()) else {
+            return Vec::new();
+        };
+        if !is_readable_range(entries_ptr, total_bytes) {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count);
+        for idx in 0..count {
+            let Some(addr) = entries_ptr.checked_add(idx * size_of::<StationUiEntry>()) else {
+                break;
+            };
+            let Some(entry) = read_copy::<StationUiEntry>(addr) else {
+                break;
+            };
+            out.push(entry);
+        }
+        out
     }
 
     /// Snapshots readable 4-byte aligned `u32` values across the first 4 KB of `mgr` for change tracking.

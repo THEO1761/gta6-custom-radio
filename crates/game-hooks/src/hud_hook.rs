@@ -3,8 +3,9 @@
 //! title/artist hash builders), locale fallback, mode flash, and bounded `256x256` cover cache hooks.
 
 use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::ffi::{c_char, c_void, CStr};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -15,8 +16,11 @@ use radio_core::metadata::TrackMeta;
 
 pub use crate::audio_hook::HookError;
 use crate::sigscan::{
-    find_unique_in_spans, is_readable_range, module_from_memory, text_readable_spans, Signature,
+    find_unique_in_spans, is_readable_range, module_from_memory, read_copy, text_readable_spans,
+    Signature,
 };
+use crate::stations::StationUiEntry;
+use crate::stock_skip::joaat_lower;
 
 const MAX_CUSTOM_SLOTS: usize = 2;
 const FIELD_BUF_BYTES: usize = 256;
@@ -36,6 +40,21 @@ pub const CUSTOM_TITLE_HASHES: [u32; MAX_CUSTOM_SLOTS] = [0xC057_1000, 0xC057_20
 /// Collision-free base sentinel GXT2 hashes for custom slot track artists (`slot 0..2`).
 /// Plain artist uses `+0x000..+0x0FF`, active timed banner uses `+0x100..+0x1FF`.
 pub const CUSTOM_ARTIST_HASHES: [u32; MAX_CUSTOM_SLOTS] = [0xC057_1100, 0xC057_2100];
+
+/// Collision-free base sentinel GXT2 hashes for custom slot big-font station names (`slot 0..2`).
+/// Low 8 bits rotate on each display update so RAGE UI station-name caches invalidate immediately.
+pub const CUSTOM_STATION_HASHES: [u32; MAX_CUSTOM_SLOTS] = [0xC057_1300, 0xC057_2300];
+
+/// Stable ASCII GXT2 label keys used if `StationUiEntry.field_08` stores a `*const c_char` text key.
+const CUSTOM_STATION_KEYS: [&CStr; MAX_CUSTOM_SLOTS] = [c"CRADIO_STN_0", c"CRADIO_STN_1"];
+
+/// Precomputed JOAAT hashes of [`CUSTOM_STATION_KEYS`].
+const CUSTOM_STATION_KEY_HASHES: [u32; MAX_CUSTOM_SLOTS] =
+    [joaat_lower("CRADIO_STN_0"), joaat_lower("CRADIO_STN_1")];
+
+/// Native sentinel written to `out_info + 0x04` by `0x02462970` when a station is absent from
+/// `[g_RadioStationManager + 0x08]`.
+pub const STATION_UI_NOT_FOUND_SENTINEL: u32 = 0xA4CB_4487;
 
 /// Transient status banner tag displayed on configuration / playlist hot-reload.
 pub const RELOAD_BANNER_TAG: &str = "[已重载]";
@@ -102,11 +121,90 @@ pub const SIG_CALL_GET_TRACK_ARTIST_HASH: Signature = Signature {
     known_rva_v1021: 0x04BF_39DE,
 };
 
+/// Verified clean-room `.text` signature for the `call GetStationUiInfo` site (`0x04BF4A17` in
+/// v1.0.2.1, native `0x677FF584DDFB6EF5`), whose `E8 rel32` target resolves to `0x04C07E20`.
+pub const SIG_CALL_GET_STATION_UI_INFO: Signature = Signature {
+    bytes: &[
+        0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF9, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xE9,
+        0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x06, 0x48, 0xB9, 0xF5, 0x6E, 0xFB, 0xDD, 0x84, 0xF5,
+        0x7F, 0x67, 0x48, 0x89, 0x08,
+    ],
+    mask: b"x????xxxxxxxxxx????xxxxxxxxxxxxxxxx",
+    known_rva_v1021: 0x04BF_4A17,
+};
+
+/// Verified clean-room `.text` signature for the self-locking read-only GXT2 lookup helper
+/// (`0x010FBF80` in v1.0.2.1: `fn(hash: u32, return_empty_if_missing: u8) -> *const c_char`).
+pub const SIG_GET_TEXT_BY_HASH_LOCKED: Signature = Signature {
+    bytes: &[
+        0x48, 0x83, 0xEC, 0x28, 0x41, 0x89, 0xD0, 0x89, 0xCA, 0x48, 0x8D, 0x4C, 0x24, 0x20, 0x48,
+        0xB8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0x89, 0x01, 0xE8, 0x00, 0x00,
+        0x00, 0x00, 0x90, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+    ],
+    mask: b"xxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxx",
+    known_rva_v1021: 0x010F_BF80,
+};
+
 type LocalisedStringGetFn = unsafe extern "C" fn(*mut u8, u8) -> *const c_char;
 type LocalisedStringResolveFn = unsafe extern "C" fn(*mut u8, *const c_char);
 type CTextGetByHashFn = unsafe extern "C" fn(*mut u64, u32, u8) -> *const c_char;
 type GetTrackHashFn = unsafe extern "C" fn(*const c_void) -> u32;
 type TrackHashInnerFn = unsafe extern "C" fn(*mut u32, *const c_void);
+type GetStationUiInfoFn = unsafe extern "C" fn(u32, *mut u8);
+type GetTextByHashLockedFn = unsafe extern "C" fn(u32, u8) -> *const c_char;
+
+/// Detected location of the big-font station display-name field inside native `StationUiEntry`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StationUiNameField {
+    #[default]
+    None = 0,
+    Field00 = 1,
+    Field04 = 2,
+    Field08Lo = 3,
+    Field08Hi = 4,
+    Field08CstrKey = 5,
+    Field08CstrRaw = 6,
+    Field10 = 7,
+}
+
+impl StationUiNameField {
+    fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Field00,
+            2 => Self::Field04,
+            3 => Self::Field08Lo,
+            4 => Self::Field08Hi,
+            5 => Self::Field08CstrKey,
+            6 => Self::Field08CstrRaw,
+            7 => Self::Field10,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Diagnostic probe summary of a single stock `StationUiEntry` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StationUiEntryProbe {
+    pub entry: StationUiEntry,
+    pub field_00_text: Option<String>,
+    pub field_04_text: Option<String>,
+    pub field_08_cstr: Option<String>,
+    pub field_08_cstr_text: Option<String>,
+    pub field_08_lo_text: Option<String>,
+    pub field_08_hi_text: Option<String>,
+    pub field_10_text: Option<String>,
+}
+
+/// Startup probe report across all native stock `StationUiEntry` rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StationUiProbeReport {
+    pub detected_name_field: StationUiNameField,
+    pub modal_field_04: u32,
+    pub modal_field_08_lo: u32,
+    pub modal_field_08_hi: u32,
+    pub rows: Vec<StationUiEntryProbe>,
+}
 
 /// Returns the transient HUD status tag for `mode`.
 pub fn mode_banner_tag(mode: PlaybackMode) -> &'static str {
@@ -501,13 +599,20 @@ static ORIG_GET_TRACK_TITLE_HASH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_TRACK_ARTIST_HASH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TRACK_TITLE_HASH_INNER: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TRACK_ARTIST_HASH_INNER: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_STATION_UI_INFO: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_CUSTOM_SLOT: AtomicUsize = AtomicUsize::new(NO_ACTIVE_SLOT);
 static SLOT_TRACK_PTRS: [AtomicUsize; MAX_CUSTOM_SLOTS] =
     [AtomicUsize::new(0), AtomicUsize::new(0)];
+static STATION_UI_NAME_FIELD: AtomicU8 = AtomicU8::new(0);
+static STATION_UI_MODAL_FIELD04: AtomicU32 = AtomicU32::new(0);
+static STATION_UI_MODAL_FIELD08_LO: AtomicU32 = AtomicU32::new(0);
+static STATION_UI_MODAL_FIELD08_HI: AtomicU32 = AtomicU32::new(0);
 static RESOLVE_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 static CTEXT_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 static TRACK_HASH_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 static TRACK_INNER_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
+static STATION_UI_INFO_HITS: AtomicU64 = AtomicU64::new(0);
+static STATION_TEXT_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 
 // Hot 32-byte L1 cache-line lookup table scanned on every text lookup.
 static SLOT_HASHES: [SlotHashes; MAX_CUSTOM_SLOTS] = [const { SlotHashes::new() }; 2];
@@ -521,6 +626,8 @@ pub struct HudOverrideHits {
     pub ctext_hits: u64,
     pub track_inner_hits: u64,
     pub track_outer_hits: u64,
+    pub station_ui_info_hits: u64,
+    pub station_text_hits: u64,
 }
 
 struct DetourInFlightGuard;
@@ -550,6 +657,8 @@ pub struct HudMetadataHook {
     artist_hash_target: Option<usize>,
     title_inner_target: Option<usize>,
     artist_inner_target: Option<usize>,
+    station_ui_info_target: Option<usize>,
+    text_by_hash_locked_addr: Option<usize>,
 }
 
 impl HudMetadataHook {
@@ -619,6 +728,25 @@ impl HudMetadataHook {
         let artist_inner_target =
             artist_hash_rva.and_then(|rva| resolve_inner_track_hash_target(module.base, rva));
 
+        let station_ui_info_target = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_CALL_GET_STATION_UI_INFO,
+            "SIG_CALL_GET_STATION_UI_INFO",
+        )
+        .ok()
+        .and_then(|m| resolve_e8_call_target_rva(m.rva, m.bytes))
+        .and_then(|rva| module.base.checked_add(rva as usize));
+
+        let text_by_hash_locked_addr = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_GET_TEXT_BY_HASH_LOCKED,
+            "SIG_GET_TEXT_BY_HASH_LOCKED",
+        )
+        .ok()
+        .and_then(|m| module.base.checked_add(m.rva as usize));
+
         if HUD_HOOK_INSTALLED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -685,6 +813,12 @@ impl HudMetadataHook {
             &ORIG_TRACK_ARTIST_HASH_INNER,
             &mut installed_targets,
         );
+        let mut installed_station_ui = try_create_optional_hook(
+            station_ui_info_target,
+            detour_get_station_ui_info as *const () as *mut c_void,
+            &ORIG_GET_STATION_UI_INFO,
+            &mut installed_targets,
+        );
 
         HUD_HOOK_ACTIVE.store(true, Ordering::Release);
 
@@ -700,6 +834,7 @@ impl HudMetadataHook {
         try_enable_optional_hook(&mut installed_artist, &ORIG_GET_TRACK_ARTIST_HASH);
         try_enable_optional_hook(&mut installed_title_inner, &ORIG_TRACK_TITLE_HASH_INNER);
         try_enable_optional_hook(&mut installed_artist_inner, &ORIG_TRACK_ARTIST_HASH_INNER);
+        try_enable_optional_hook(&mut installed_station_ui, &ORIG_GET_STATION_UI_INFO);
 
         Ok(Self {
             localised_target,
@@ -709,7 +844,45 @@ impl HudMetadataHook {
             artist_hash_target: installed_artist,
             title_inner_target: installed_title_inner,
             artist_inner_target: installed_artist_inner,
+            station_ui_info_target: installed_station_ui,
+            text_by_hash_locked_addr,
         })
+    }
+
+    /// Returns whether the `GetStationUiInfo` (`0x04C07E20`) detour is active.
+    pub fn has_station_ui_info_hook(&self) -> bool {
+        self.station_ui_info_target.is_some()
+    }
+
+    /// Returns whether the self-locking GXT2 text probe helper (`0x010FBF80`) was resolved.
+    pub fn has_locked_text_lookup(&self) -> bool {
+        self.text_by_hash_locked_addr.is_some()
+    }
+
+    /// Returns the currently active `StationUiEntry` display-name field strategy.
+    pub fn detected_station_ui_name_field(&self) -> StationUiNameField {
+        StationUiNameField::from_u8(STATION_UI_NAME_FIELD.load(Ordering::Acquire))
+    }
+
+    /// Probes the stock `StationUiEntry` rows from `[g_RadioStationManager + 0x08]` against the
+    /// game's self-locking GXT2 table (`0x010FBF80`) and configures `detour_get_station_ui_info`.
+    pub fn configure_station_ui_entries(&self, entries: &[StationUiEntry]) -> StationUiProbeReport {
+        let lookup_addr = self.text_by_hash_locked_addr.unwrap_or(0);
+        let report = probe_station_ui_entries_with(
+            entries,
+            |hash| lookup_locked_gxt_text(lookup_addr, hash),
+            read_optional_ascii_cstr,
+        );
+        self.apply_station_ui_probe_config(&report);
+        report
+    }
+
+    /// Publishes a previously computed [`StationUiProbeReport`] to the lock-free `GetStationUiInfo` detour.
+    pub fn apply_station_ui_probe_config(&self, report: &StationUiProbeReport) {
+        STATION_UI_MODAL_FIELD04.store(report.modal_field_04, Ordering::Release);
+        STATION_UI_MODAL_FIELD08_LO.store(report.modal_field_08_lo, Ordering::Release);
+        STATION_UI_MODAL_FIELD08_HI.store(report.modal_field_08_hi, Ordering::Release);
+        STATION_UI_NAME_FIELD.store(report.detected_name_field as u8, Ordering::Release);
     }
 
     /// Returns whether `fwLocalisedString::Resolve` (`0x00C3F3E0`) detour is active.
@@ -758,6 +931,8 @@ impl HudMetadataHook {
             ctext_hits: CTEXT_OVERRIDE_HITS.load(Ordering::Relaxed),
             track_inner_hits: TRACK_INNER_OVERRIDE_HITS.load(Ordering::Relaxed),
             track_outer_hits: TRACK_HASH_OVERRIDE_HITS.load(Ordering::Relaxed),
+            station_ui_info_hits: STATION_UI_INFO_HITS.load(Ordering::Relaxed),
+            station_text_hits: STATION_TEXT_OVERRIDE_HITS.load(Ordering::Relaxed),
         }
     }
 
@@ -868,7 +1043,7 @@ impl HudMetadataHook {
 
 impl Drop for HudMetadataHook {
     fn drop(&mut self) {
-        let mut targets = Vec::with_capacity(7);
+        let mut targets = Vec::with_capacity(8);
         targets.push(self.localised_target);
         if let Some(addr) = self.resolve_target {
             targets.push(addr);
@@ -886,6 +1061,9 @@ impl Drop for HudMetadataHook {
             targets.push(addr);
         }
         if let Some(addr) = self.artist_inner_target {
+            targets.push(addr);
+        }
+        if let Some(addr) = self.station_ui_info_target {
             targets.push(addr);
         }
         teardown_hud_hooks(&targets);
@@ -985,10 +1163,16 @@ fn reset_hud_state() {
     guard.slots = [None, None];
     guard.covers = [None, None];
     ACTIVE_CUSTOM_SLOT.store(NO_ACTIVE_SLOT, Ordering::Release);
+    STATION_UI_NAME_FIELD.store(StationUiNameField::None as u8, Ordering::Release);
+    STATION_UI_MODAL_FIELD04.store(0, Ordering::Release);
+    STATION_UI_MODAL_FIELD08_LO.store(0, Ordering::Release);
+    STATION_UI_MODAL_FIELD08_HI.store(0, Ordering::Release);
     RESOLVE_OVERRIDE_HITS.store(0, Ordering::Release);
     CTEXT_OVERRIDE_HITS.store(0, Ordering::Release);
     TRACK_HASH_OVERRIDE_HITS.store(0, Ordering::Release);
     TRACK_INNER_OVERRIDE_HITS.store(0, Ordering::Release);
+    STATION_UI_INFO_HITS.store(0, Ordering::Release);
+    STATION_TEXT_OVERRIDE_HITS.store(0, Ordering::Release);
     for idx in 0..MAX_CUSTOM_SLOTS {
         SLOT_TRACK_PTRS[idx].store(0, Ordering::Release);
         SLOT_HASHES[idx].ready.store(false, Ordering::Release);
@@ -1036,9 +1220,16 @@ fn teardown_hud_hooks(targets: &[usize]) {
         ORIG_GET_TRACK_ARTIST_HASH.store(0, Ordering::Release);
         ORIG_TRACK_TITLE_HASH_INNER.store(0, Ordering::Release);
         ORIG_TRACK_ARTIST_HASH_INNER.store(0, Ordering::Release);
+        ORIG_GET_STATION_UI_INFO.store(0, Ordering::Release);
         reset_hud_state();
         HUD_HOOK_INSTALLED.store(false, Ordering::Release);
     }
+}
+
+#[inline]
+fn current_station_sentinel_hash(slot: usize) -> u32 {
+    let gen = SLOT_RINGS[slot].display_gen.load(Ordering::Acquire) & 0xFF;
+    CUSTOM_STATION_HASHES[slot] | gen
 }
 
 #[inline]
@@ -1082,7 +1273,12 @@ fn lookup_override_cstr(hash: u32) -> Option<*const c_char> {
         if !hashes.ready.load(Ordering::Acquire) {
             continue;
         }
-        if hashes.station.load(Ordering::Acquire) == hash {
+        let bound_station = hashes.station.load(Ordering::Acquire);
+        if (bound_station != 0 && bound_station == hash)
+            || (hash & 0xFFFF_FF00) == CUSTOM_STATION_HASHES[slot]
+            || hash == CUSTOM_STATION_KEY_HASHES[slot]
+        {
+            STATION_TEXT_OVERRIDE_HITS.fetch_add(1, Ordering::Relaxed);
             return Some(SLOT_RINGS[slot].station.current_ptr());
         }
         let bound_title = hashes.title.load(Ordering::Acquire);
@@ -1334,4 +1530,290 @@ unsafe extern "C" fn detour_get_track_artist_hash(handle: *const c_void) -> u32 
     }
 
     orig_hash
+}
+
+fn read_utf8_cstr_bounded(ptr: usize, max_len: usize) -> Option<String> {
+    if ptr < 0x1_0000 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(max_len.min(96));
+    for idx in 0..max_len {
+        let addr = ptr.checked_add(idx)?;
+        let byte = read_copy::<u8>(addr)?;
+        if byte == 0 {
+            break;
+        }
+        buf.push(byte);
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn read_optional_ascii_cstr(val: u64) -> Option<String> {
+    let ptr = usize::try_from(val).ok()?;
+    let text = read_utf8_cstr_bounded(ptr, 64)?;
+    if text.len() >= 2 && text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+fn lookup_locked_gxt_text(lookup_addr: usize, hash: u32) -> Option<String> {
+    if lookup_addr < 0x1_0000 || hash == 0 {
+        return None;
+    }
+    // SAFETY: `lookup_addr` is verified against `SIG_GET_TEXT_BY_HASH_LOCKED` (`0x010FBF80`),
+    // which acquires the global GXT2 mutex internally, calls `CText_GetByHash(slot_key, hash, 0)`,
+    // and returns `NULL` when absent.
+    let lookup_fn: GetTextByHashLockedFn = unsafe { core::mem::transmute(lookup_addr) };
+    let ptr = unsafe { lookup_fn(hash, 0) } as usize;
+    read_utf8_cstr_bounded(ptr, 96)
+}
+
+fn dominant_shared_u32(values: impl Iterator<Item = u32>, total: usize) -> u32 {
+    if total < 2 {
+        return 0;
+    }
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for val in values {
+        if val != 0 && val != STATION_UI_NOT_FOUND_SENTINEL {
+            *counts.entry(val).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|&(_, cnt)| cnt)
+        .filter(|&(_, cnt)| cnt >= 2 && cnt * 2 >= total)
+        .map_or(0, |(val, _)| val)
+}
+
+/// Pure, testable analyzer for native stock `StationUiEntry` rows that classifies which field
+/// holds the big-font station display-name label/hash and extracts shared modal defaults.
+pub fn probe_station_ui_entries_with<F, G>(
+    entries: &[StationUiEntry],
+    mut lookup_text: F,
+    mut read_cstr: G,
+) -> StationUiProbeReport
+where
+    F: FnMut(u32) -> Option<String>,
+    G: FnMut(u64) -> Option<String>,
+{
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut hits_00 = 0usize;
+    let mut hits_04 = 0usize;
+    let mut hits_08_lo = 0usize;
+    let mut hits_08_hi = 0usize;
+    let mut hits_08_cstr_key = 0usize;
+    let mut hits_08_cstr_raw = 0usize;
+    let mut hits_10 = 0usize;
+
+    for &entry in entries {
+        let field_00_text = lookup_text(entry.station_hash);
+        let field_04_text = lookup_text(entry.field_04);
+        let field_08_cstr = read_cstr(entry.field_08);
+        let field_08_cstr_text = field_08_cstr
+            .as_deref()
+            .and_then(|key| lookup_text(joaat_lower(key)));
+        let (field_08_lo_text, field_08_hi_text) = if field_08_cstr.is_none() {
+            (
+                lookup_text(entry.field_08 as u32),
+                lookup_text((entry.field_08 >> 32) as u32),
+            )
+        } else {
+            (None, None)
+        };
+        let field_10_text = lookup_text(entry.field_10);
+
+        if field_00_text.is_some() {
+            hits_00 += 1;
+        }
+        if field_04_text.is_some() {
+            hits_04 += 1;
+        }
+        if field_08_lo_text.is_some() {
+            hits_08_lo += 1;
+        }
+        if field_08_hi_text.is_some() {
+            hits_08_hi += 1;
+        }
+        if field_08_cstr_text.is_some() {
+            hits_08_cstr_key += 1;
+        } else if field_08_cstr.is_some() {
+            hits_08_cstr_raw += 1;
+        }
+        if field_10_text.is_some() {
+            hits_10 += 1;
+        }
+
+        rows.push(StationUiEntryProbe {
+            entry,
+            field_00_text,
+            field_04_text,
+            field_08_cstr,
+            field_08_cstr_text,
+            field_08_lo_text,
+            field_08_hi_text,
+            field_10_text,
+        });
+    }
+
+    let min_hits = (entries.len() / 2).max(1);
+    // Ordered lowest-to-highest tie-break priority because `Iterator::max_by_key` returns the last maximum.
+    let gxt_candidates = [
+        (StationUiNameField::Field00, hits_00),
+        (StationUiNameField::Field08CstrKey, hits_08_cstr_key),
+        (StationUiNameField::Field08Hi, hits_08_hi),
+        (StationUiNameField::Field08Lo, hits_08_lo),
+        (StationUiNameField::Field10, hits_10),
+        (StationUiNameField::Field04, hits_04),
+    ];
+
+    let detected_name_field = if entries.is_empty() {
+        StationUiNameField::None
+    } else if let Some((field, count)) = gxt_candidates.into_iter().max_by_key(|&(_, cnt)| cnt) {
+        if count >= min_hits {
+            field
+        } else if hits_08_cstr_raw >= min_hits {
+            StationUiNameField::Field08CstrRaw
+        } else {
+            StationUiNameField::None
+        }
+    } else {
+        StationUiNameField::None
+    };
+
+    let modal_field_04 = dominant_shared_u32(entries.iter().map(|e| e.field_04), entries.len());
+    let modal_field_08_lo =
+        dominant_shared_u32(entries.iter().map(|e| e.field_08 as u32), entries.len());
+    let modal_field_08_hi = dominant_shared_u32(
+        entries.iter().map(|e| (e.field_08 >> 32) as u32),
+        entries.len(),
+    );
+
+    StationUiProbeReport {
+        detected_name_field,
+        modal_field_04,
+        modal_field_08_lo,
+        modal_field_08_hi,
+        rows,
+    }
+}
+
+#[inline]
+fn find_slot_by_station_hash(station_hash: u32) -> Option<usize> {
+    if station_hash == 0 {
+        return None;
+    }
+    for (slot, hashes) in SLOT_HASHES.iter().enumerate() {
+        if hashes.ready.load(Ordering::Acquire)
+            && hashes.station.load(Ordering::Acquire) == station_hash
+        {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+unsafe extern "C" fn detour_get_station_ui_info(station_hash: u32, out_info: *mut u8) {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    let orig_addr = ORIG_GET_STATION_UI_INFO.load(Ordering::Acquire);
+    if orig_addr != 0 {
+        // SAFETY: `orig_addr` is the valid MinHook trampoline for `GetStationUiInfo`.
+        let orig: GetStationUiInfoFn = unsafe { core::mem::transmute(orig_addr) };
+        unsafe { orig(station_hash, out_info) };
+    }
+
+    if (out_info as usize) < 0x1_0000 || !HUD_HOOK_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+
+    let Some(slot) = find_slot_by_station_hash(station_hash) else {
+        return;
+    };
+
+    STATION_UI_INFO_HITS.fetch_add(1, Ordering::Relaxed);
+    let mode = StationUiNameField::from_u8(STATION_UI_NAME_FIELD.load(Ordering::Acquire));
+    let modal_f04 = STATION_UI_MODAL_FIELD04.load(Ordering::Acquire);
+
+    // SAFETY: `GetStationUiInfo` writes only offsets +0x00, +0x04, +0x08 (u64), and +0x10 (u32).
+    // Never touch +0x14 because the caller's output struct is 20 bytes (`0x14`) in `0x02462970`.
+    unsafe {
+        match mode {
+            StationUiNameField::Field04 => {
+                core::ptr::write_unaligned(out_info as *mut u32, station_hash);
+                core::ptr::write_unaligned(
+                    out_info.add(0x04) as *mut u32,
+                    current_station_sentinel_hash(slot),
+                );
+            }
+            StationUiNameField::Field10 => {
+                core::ptr::write_unaligned(out_info as *mut u32, station_hash);
+                if core::ptr::read_unaligned(out_info.add(0x04) as *const u32)
+                    == STATION_UI_NOT_FOUND_SENTINEL
+                {
+                    core::ptr::write_unaligned(out_info.add(0x04) as *mut u32, modal_f04);
+                }
+                core::ptr::write_unaligned(
+                    out_info.add(0x10) as *mut u32,
+                    current_station_sentinel_hash(slot),
+                );
+            }
+            StationUiNameField::Field08Lo => {
+                core::ptr::write_unaligned(out_info as *mut u32, station_hash);
+                if core::ptr::read_unaligned(out_info.add(0x04) as *const u32)
+                    == STATION_UI_NOT_FOUND_SENTINEL
+                {
+                    core::ptr::write_unaligned(out_info.add(0x04) as *mut u32, modal_f04);
+                }
+                let hi = STATION_UI_MODAL_FIELD08_HI.load(Ordering::Acquire) as u64;
+                let packed = (current_station_sentinel_hash(slot) as u64) | (hi << 32);
+                core::ptr::write_unaligned(out_info.add(0x08) as *mut u64, packed);
+            }
+            StationUiNameField::Field08Hi => {
+                core::ptr::write_unaligned(out_info as *mut u32, station_hash);
+                if core::ptr::read_unaligned(out_info.add(0x04) as *const u32)
+                    == STATION_UI_NOT_FOUND_SENTINEL
+                {
+                    core::ptr::write_unaligned(out_info.add(0x04) as *mut u32, modal_f04);
+                }
+                let lo = STATION_UI_MODAL_FIELD08_LO.load(Ordering::Acquire) as u64;
+                let packed = lo | ((current_station_sentinel_hash(slot) as u64) << 32);
+                core::ptr::write_unaligned(out_info.add(0x08) as *mut u64, packed);
+            }
+            StationUiNameField::Field08CstrKey => {
+                core::ptr::write_unaligned(out_info as *mut u32, station_hash);
+                if core::ptr::read_unaligned(out_info.add(0x04) as *const u32)
+                    == STATION_UI_NOT_FOUND_SENTINEL
+                {
+                    core::ptr::write_unaligned(out_info.add(0x04) as *mut u32, modal_f04);
+                }
+                let key_ptr = CUSTOM_STATION_KEYS[slot].as_ptr() as usize as u64;
+                core::ptr::write_unaligned(out_info.add(0x08) as *mut u64, key_ptr);
+            }
+            StationUiNameField::Field08CstrRaw => {
+                core::ptr::write_unaligned(out_info as *mut u32, station_hash);
+                if core::ptr::read_unaligned(out_info.add(0x04) as *const u32)
+                    == STATION_UI_NOT_FOUND_SENTINEL
+                {
+                    core::ptr::write_unaligned(out_info.add(0x04) as *mut u32, modal_f04);
+                }
+                let str_ptr = SLOT_RINGS[slot].station.current_ptr() as usize as u64;
+                core::ptr::write_unaligned(out_info.add(0x08) as *mut u64, str_ptr);
+            }
+            StationUiNameField::Field00 => {
+                core::ptr::write_unaligned(out_info as *mut u32, station_hash);
+                if modal_f04 != 0
+                    && core::ptr::read_unaligned(out_info.add(0x04) as *const u32)
+                        == STATION_UI_NOT_FOUND_SENTINEL
+                {
+                    core::ptr::write_unaligned(out_info.add(0x04) as *mut u32, modal_f04);
+                }
+            }
+            StationUiNameField::None => {}
+        }
+    }
 }
