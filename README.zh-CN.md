@@ -135,13 +135,13 @@ enabled = true
 
 | 功能 | Xbox / GameInput | DualSense (PS5) | 键盘 / 媒体键 |
 | :--- | :--- | :--- | :--- |
-| **下一首** *（自定义 + 20 个官方音乐电台）* | `DpadLeft + RB` | `十字键左 + R1` | `Ctrl + ]` / `MediaNext` |
+| **下一首** *（自定义 + 20 个官方音乐电台）* | `DpadLeft + B` | `十字键左 + ○` | `Ctrl + ]` / `MediaNext` |
 | **上一首** *（自定义历史 / 官方重播本首）* | `DpadLeft + X` | `十字键左 + □` | `Ctrl + [` / `MediaPrev` |
 | **暂停 / 继续** *（自定义电台）* | `DpadLeft + Y` | `十字键左 + △` | `Ctrl + \` / `MediaPlayPause` |
-| **切换播放模式** *（随机 / 顺序 / 单曲循环）* | `DpadLeft + RS` | `十字键左 + R3` | `Ctrl + Shift + L` |
-| **下一组电台 Bank** | `DpadLeft + RB + Y` | `十字键左 + R1 + △` | `Ctrl + Alt + ]` |
+| **切换播放模式** *（随机 / 顺序 / 单曲循环）* | `DpadLeft + RT` | `十字键左 + R2` | `Ctrl + Shift + L` |
+| **下一组电台 Bank** | `DpadLeft + B + Y` | `十字键左 + ○ + △` | `Ctrl + Alt + ]` |
 | **上一组电台 Bank** | `DpadLeft + X + Y` | `十字键左 + □ + △` | `Ctrl + Alt + [` |
-| **立即热重载配置** | `DpadLeft + View` | `十字键左 + Create` | `Ctrl + Shift + R` |
+| **立即热重载配置** | `DpadLeft + LT` | `十字键左 + L2` | `Ctrl + Shift + R` |
 | **总开关（静音/恢复自定义电台）** | *（默认未绑定）* | *（默认未绑定）* | `Ctrl + Shift + M` |
 
 详细按键映射语法、别名及 `LB+Dpad*` 冲突说明请参阅 [`docs/controls.md`](docs/controls.md)。

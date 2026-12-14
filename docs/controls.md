@@ -12,13 +12,13 @@ Hold **D-Pad Left (`DpadLeft`)** + action button on your controller to control p
 
 | Action / 功能 | Custom Station Behavior<br>自定义电台行为 | Stock Music (20 Stations)<br>官方音乐电台 (20 台) | Xbox / GameInput | DualSense (PS5) | Keyboard / Media Key<br>键盘 / 媒体键 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Next Track**<br>下一首 | Advance to next track (shuffle/seq/repeat)<br>切换至下一首 | Native track advance (`AddTimeOffset`)<br>原生切换下一首并刷新 HUD | `DpadLeft+RB` | `D-Pad Left + R1` | `Ctrl+]`<br>`MediaNext` |
+| **Next Track**<br>下一首 | Advance to next track (shuffle/seq/repeat)<br>切换至下一首 | Native track advance (`AddTimeOffset`)<br>原生切换下一首并刷新 HUD | `DpadLeft+B` | `D-Pad Left + Circle (○)` | `Ctrl+]`<br>`MediaNext` |
 | **Previous Track**<br>上一首 | Back in 256-track history / previous track<br>返回播放历史上一首 | Restart current track from `0.0s`<br>重头重播当前曲目 | `DpadLeft+X` | `D-Pad Left + Square (□)` | `Ctrl+[`<br>`MediaPrev` |
 | **Pause / Resume**<br>暂停 / 继续 | Toggle playback with 20ms micro-fade<br>20ms 平滑淡入淡出暂停/恢复 | *(Controls custom slot 0 when off-custom)*<br>*（切离自定义台时仍控制自定义槽位 0）* | `DpadLeft+Y` | `D-Pad Left + Triangle (△)` | `Ctrl+\`<br>`MediaPlayPause` |
-| **Cycle Playback Mode**<br>切换播放模式 | Cycle `shuffle` → `sequential` → `repeat_one` + 2.5s HUD tag<br>循环切换随机/顺序/单曲循环 | *(Controls custom slot 0 when off-custom)*<br>*（切离自定义台时仍控制自定义槽位 0）* | `DpadLeft+RS` | `D-Pad Left + R3` | `Ctrl+Shift+L` |
-| **Next Station Bank**<br>下一组电台 Bank | Swap active 2-station bank forward<br>向前切换下一组 2 个自定义电台 | Works globally across banks<br>全局生效 | `DpadLeft+RB+Y` | `D-Pad Left + R1 + Triangle (△)` | `Ctrl+Alt+]` |
+| **Cycle Playback Mode**<br>切换播放模式 | Cycle `shuffle` → `sequential` → `repeat_one` + 2.5s HUD tag<br>循环切换随机/顺序/单曲循环 | *(Controls custom slot 0 when off-custom)*<br>*（切离自定义台时仍控制自定义槽位 0）* | `DpadLeft+RT` | `D-Pad Left + R2` | `Ctrl+Shift+L` |
+| **Next Station Bank**<br>下一组电台 Bank | Swap active 2-station bank forward<br>向前切换下一组 2 个自定义电台 | Works globally across banks<br>全局生效 | `DpadLeft+B+Y` | `D-Pad Left + Circle (○) + Triangle (△)` | `Ctrl+Alt+]` |
 | **Prev Station Bank**<br>上一组电台 Bank | Swap active 2-station bank backward<br>向后切换上一组 2 个自定义电台 | Works globally across banks<br>全局生效 | `DpadLeft+X+Y` | `D-Pad Left + Square (□) + Triangle (△)` | `Ctrl+Alt+[` |
-| **Hot Reload Config**<br>立即热重载配置 | Reload `custom_radio.toml` & playlists + `[Reload]`/`[已重载]` banner<br>立即重载配置与歌单 | Works globally<br>全局生效 | `DpadLeft+View` | `D-Pad Left + Create` | `Ctrl+Shift+R` |
+| **Hot Reload Config**<br>立即热重载配置 | Reload `custom_radio.toml` & playlists + `[Reload]`/`[已重载]` banner<br>立即重载配置与歌单 | Works globally<br>全局生效 | `DpadLeft+LT` | `D-Pad Left + L2` | `Ctrl+Shift+R` |
 | **Toggle Master Radio**<br>总开关 | Mute/unmute all custom stations<br>静音/恢复所有自定义电台 | Works globally<br>全局生效 | *(Unbound / 未绑定)* | *(Unbound / 未绑定)* | `Ctrl+Shift+M` |
 
 > **Talk Stations Note / 脱口秀电台说明**:

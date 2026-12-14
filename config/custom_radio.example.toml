@@ -28,14 +28,14 @@ enabled = true
 
 [controls]
 # Gamepad chord bindings (Xbox / DualSense via XInput / GameInput)
-# Hold DpadLeft (radio wheel open) + action button to avoid weapon-wheel (LB) conflicts
-next_track_pad = "DpadLeft+RB"
+# Hold DpadLeft (radio wheel open) + X / Y / B / LT / RT to avoid both LB (weapon wheel) and RB (next station) conflicts
+next_track_pad = "DpadLeft+B"
 prev_track_pad = "DpadLeft+X"
 pause_pad = "DpadLeft+Y"
-cycle_mode_pad = "DpadLeft+RS"
-next_bank_pad = "DpadLeft+RB+Y"
+cycle_mode_pad = "DpadLeft+RT"
+next_bank_pad = "DpadLeft+B+Y"
 prev_bank_pad = "DpadLeft+X+Y"
-hot_reload_pad = "DpadLeft+View"
+hot_reload_pad = "DpadLeft+LT"
 toggle_master_pad = ""
 
 # Keyboard bindings (string or array of strings; only active while GTA VI is focused)

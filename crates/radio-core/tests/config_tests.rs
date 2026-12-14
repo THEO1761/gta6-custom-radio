@@ -56,13 +56,13 @@ fn test_parse_example_toml_matches_spec_defaults() {
     assert!(cfg.stations.len() >= 2);
     assert_eq!(cfg.controls, ControlsConfig::default());
 
-    assert_eq!(cfg.controls.next_track_pad, "DpadLeft+RB");
+    assert_eq!(cfg.controls.next_track_pad, "DpadLeft+B");
     assert_eq!(cfg.controls.prev_track_pad, "DpadLeft+X");
     assert_eq!(cfg.controls.pause_pad, "DpadLeft+Y");
-    assert_eq!(cfg.controls.cycle_mode_pad, "DpadLeft+RS");
-    assert_eq!(cfg.controls.next_bank_pad, "DpadLeft+RB+Y");
+    assert_eq!(cfg.controls.cycle_mode_pad, "DpadLeft+RT");
+    assert_eq!(cfg.controls.next_bank_pad, "DpadLeft+B+Y");
     assert_eq!(cfg.controls.prev_bank_pad, "DpadLeft+X+Y");
-    assert_eq!(cfg.controls.hot_reload_pad, "DpadLeft+View");
+    assert_eq!(cfg.controls.hot_reload_pad, "DpadLeft+LT");
     assert_eq!(cfg.controls.toggle_master_pad, "");
 
     assert_eq!(cfg.controls.next_track_key, vec!["Ctrl+]", "MediaNext"]);

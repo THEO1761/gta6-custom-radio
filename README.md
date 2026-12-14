@@ -135,13 +135,13 @@ Hold **D-Pad Left** (radio wheel hold) + action button on controller to avoid we
 
 | Action | Xbox / GameInput | DualSense | Keyboard / Media Key |
 | :--- | :--- | :--- | :--- |
-| **Next Track** *(Custom + 20 Stock Music)* | `DpadLeft + RB` | `D-Pad Left + R1` | `Ctrl + ]` / `MediaNext` |
+| **Next Track** *(Custom + 20 Stock Music)* | `DpadLeft + B` | `D-Pad Left + Circle` | `Ctrl + ]` / `MediaNext` |
 | **Prev Track** *(Custom History / Stock Restart)* | `DpadLeft + X` | `D-Pad Left + Square` | `Ctrl + [` / `MediaPrev` |
 | **Pause / Resume** *(Custom)* | `DpadLeft + Y` | `D-Pad Left + Triangle` | `Ctrl + \` / `MediaPlayPause` |
-| **Cycle Mode** *(Shuffle / Seq / Repeat One)* | `DpadLeft + RS` | `D-Pad Left + R3` | `Ctrl + Shift + L` |
-| **Next Station Bank** | `DpadLeft + RB + Y` | `D-Pad Left + R1 + Triangle` | `Ctrl + Alt + ]` |
+| **Cycle Mode** *(Shuffle / Seq / Repeat One)* | `DpadLeft + RT` | `D-Pad Left + R2` | `Ctrl + Shift + L` |
+| **Next Station Bank** | `DpadLeft + B + Y` | `D-Pad Left + Circle + Triangle` | `Ctrl + Alt + ]` |
 | **Prev Station Bank** | `DpadLeft + X + Y` | `D-Pad Left + Square + Triangle` | `Ctrl + Alt + [` |
-| **Hot Reload Config** | `DpadLeft + View` | `D-Pad Left + Create` | `Ctrl + Shift + R` |
+| **Hot Reload Config** | `DpadLeft + LT` | `D-Pad Left + L2` | `Ctrl + Shift + R` |
 | **Toggle Master Radio** | *(Unbound)* | *(Unbound)* | `Ctrl + Shift + M` |
 
 Full remapping reference, token aliases, and `LB+Dpad*` notes: [`docs/controls.md`](docs/controls.md).

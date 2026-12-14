@@ -81,13 +81,13 @@ pub struct ControlsConfig {
 impl Default for ControlsConfig {
     fn default() -> Self {
         Self {
-            next_track_pad: "DpadLeft+RB".to_owned(),
+            next_track_pad: "DpadLeft+B".to_owned(),
             prev_track_pad: "DpadLeft+X".to_owned(),
             pause_pad: "DpadLeft+Y".to_owned(),
-            cycle_mode_pad: "DpadLeft+RS".to_owned(),
-            next_bank_pad: "DpadLeft+RB+Y".to_owned(),
+            cycle_mode_pad: "DpadLeft+RT".to_owned(),
+            next_bank_pad: "DpadLeft+B+Y".to_owned(),
             prev_bank_pad: "DpadLeft+X+Y".to_owned(),
-            hot_reload_pad: "DpadLeft+View".to_owned(),
+            hot_reload_pad: "DpadLeft+LT".to_owned(),
             toggle_master_pad: String::new(),
             next_track_key: vec!["Ctrl+]".to_owned(), "MediaNext".to_owned()],
             prev_track_key: vec!["Ctrl+[".to_owned(), "MediaPrev".to_owned()],
