@@ -11,14 +11,14 @@ use minhook::MinHook;
 use radio_core::decoder::AudioConsumer;
 
 use crate::sigscan::{
-    find_unique_in_spans, is_readable_range, is_writable_range, text_readable_spans,
-    MappedGameModule, Signature,
+    find_unique_in_spans, is_readable_range, text_readable_spans, MappedGameModule, Signature,
 };
 
 const SUBMIX_SLOT_COUNT: usize = 8;
 const MIX_FRAME_SAMPLES: usize = 256;
 const PCM_I16_SCALE: f32 = 1.0 / 32768.0;
 
+const SUBMIX_MIX_BUF_IDS_OFFSET: usize = 0x628;
 const SUBMIX_MIX_BUF_PTRS_OFFSET: usize = 0x670;
 const SUBMIX_NUM_CHANNELS_OFFSET: usize = 0x7D0;
 const SUBMIX_ID_OFFSET: usize = 0x7D4;
@@ -26,7 +26,6 @@ const SUBMIX_SILENT_FRAME_COUNT_OFFSET: usize = 0x7F0;
 const SUBMIX_HAS_MIX_BUFFERS_OFFSET: usize = 0x802;
 const SUBMIX_IS_SILENT_OFFSET: usize = 0x80A;
 const SUBMIX_HAS_INPUT_SOURCES_OFFSET: usize = 0x80C;
-const SUBMIX_STRUCT_MIN_SIZE: usize = 0x820;
 
 /// Verified clean-room `.text` signature for `audMixerSubmix::Mix` (`0x04E59680` in v1.0.2.1).
 pub const SIG_SUBMIX_MIX: Signature = Signature {
@@ -423,11 +422,14 @@ fn find_active_custom_for_submix(
 }
 
 #[inline]
+fn is_valid_submix_ptr(ptr: *mut u8) -> bool {
+    (ptr as usize) >= 0x1_0000
+}
+
+#[inline]
 fn is_valid_audio_buffer(ptr: *mut f32) -> bool {
     let addr = ptr as usize;
-    addr >= 0x1_0000
-        && addr.is_multiple_of(core::mem::align_of::<f32>())
-        && is_writable_range(addr, MIX_FRAME_SAMPLES * core::mem::size_of::<f32>())
+    addr >= 0x1_0000 && addr.is_multiple_of(core::mem::align_of::<f32>())
 }
 
 unsafe extern "system" fn detour_submix_mix(
@@ -437,16 +439,12 @@ unsafe extern "system" fn detour_submix_mix(
     a4: usize,
 ) -> usize {
     let _in_flight = InFlightGuard::enter();
-    if ACTIVE_HW_COUNT.load(Ordering::Acquire) != 0
-        && is_readable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE)
-    {
-        // SAFETY: `is_readable_range` verified `[submix, submix + 0x820)` is committed readable memory.
+    if ACTIVE_HW_COUNT.load(Ordering::Acquire) != 0 && is_valid_submix_ptr(submix) {
+        // SAFETY: `audMixerSubmix::Mix` is invoked by RAGE's mixer with a valid `0x820`-byte `audMixerSubmix*`.
+        // Zero OS syscalls (`VirtualQuery`) on the real-time 187.5 Hz audio thread to avoid AddressCreationLock stalls.
         let submix_id =
             unsafe { core::ptr::read_unaligned(submix.add(SUBMIX_ID_OFFSET) as *const u32) };
-        if find_active_custom_for_submix(&RADIO_S_IDS, submix_id).is_some()
-            && is_writable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE)
-        {
-            // SAFETY: `is_writable_range` verified `[submix, submix + 0x820)` is writable.
+        if find_active_custom_for_submix(&RADIO_S_IDS, submix_id).is_some() {
             unsafe {
                 core::ptr::write_unaligned(
                     submix.add(SUBMIX_SILENT_FRAME_COUNT_OFFSET) as *mut u32,
@@ -455,15 +453,18 @@ unsafe extern "system" fn detour_submix_mix(
                 core::ptr::write_unaligned(submix.add(SUBMIX_IS_SILENT_OFFSET), 0);
                 core::ptr::write_unaligned(submix.add(SUBMIX_HAS_INPUT_SOURCES_OFFSET), 1);
 
+                let id0 =
+                    core::ptr::read_unaligned(submix.add(SUBMIX_MIX_BUF_IDS_OFFSET) as *const u16);
                 let ptr0 = core::ptr::read_unaligned(
                     submix.add(SUBMIX_MIX_BUF_PTRS_OFFSET) as *const *mut f32
                 );
                 let ptr1 = core::ptr::read_unaligned(
                     submix.add(SUBMIX_MIX_BUF_PTRS_OFFSET + 8) as *const *mut f32
                 );
-                let has_bufs = core::ptr::read_unaligned(submix.add(SUBMIX_HAS_MIX_BUFFERS_OFFSET));
 
-                if ptr0.is_null() || ptr1.is_null() || has_bufs == 0 {
+                // Only allocate when buffers are actually unallocated (never re-allocate when
+                // `ptr0`/`ptr1` are already valid, which would leak frame buffers from the pool).
+                if id0 == 0xFFFF || ptr0.is_null() || ptr1.is_null() {
                     let alloc_addr = FN_ALLOC_SUBMIX_BUFFERS.load(Ordering::Acquire);
                     if alloc_addr != 0 {
                         let alloc_fn: AllocBuffersFn = core::mem::transmute(alloc_addr);
@@ -517,12 +518,10 @@ fn resolve_process_dsp_from_mix(module: &MappedGameModule, mix_rva: usize) -> Op
 
 #[inline]
 unsafe fn inject_custom_audio_if_active(submix: *mut u8) {
-    if ACTIVE_HW_COUNT.load(Ordering::Acquire) == 0
-        || !is_readable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE)
-    {
+    if ACTIVE_HW_COUNT.load(Ordering::Acquire) == 0 || !is_valid_submix_ptr(submix) {
         return;
     }
-    // SAFETY: `is_readable_range` verified `[submix, submix + 0x820)` is readable.
+    // SAFETY: Caller is RAGE's mixer passing a valid `0x820`-byte `audMixerSubmix*`.
     let submix_id =
         unsafe { core::ptr::read_unaligned(submix.add(SUBMIX_ID_OFFSET) as *const u32) };
     if find_active_custom_for_submix(&RADIO_M_IDS, submix_id).is_some() {
@@ -532,7 +531,7 @@ unsafe fn inject_custom_audio_if_active(submix: *mut u8) {
             core::ptr::read_unaligned(submix.add(SUBMIX_MIX_BUF_PTRS_OFFSET) as *const *mut f32)
         };
         if has_bufs != 0 && is_valid_audio_buffer(ptr0) {
-            // SAFETY: `is_valid_audio_buffer` verified non-null, aligned, writable `[f32; 256]`.
+            // SAFETY: `is_valid_audio_buffer` verified non-null, aligned `[f32; 256]`.
             let mono = unsafe { &mut *(ptr0 as *mut [f32; MIX_FRAME_SAMPLES]) };
             mono.fill(0.0);
         }
@@ -561,14 +560,12 @@ unsafe fn inject_custom_audio_if_active(submix: *mut u8) {
                     let right = unsafe { &mut *(ptr1 as *mut [f32; MIX_FRAME_SAMPLES]) };
                     if mix_or_passthrough(Some(custom_slot), consumers, left, right) {
                         INJECTED_FRAMES.fetch_add(1, Ordering::Relaxed);
-                        if is_writable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE) {
-                            unsafe {
-                                core::ptr::write_unaligned(
-                                    submix.add(SUBMIX_SILENT_FRAME_COUNT_OFFSET) as *mut u32,
-                                    0,
-                                );
-                                core::ptr::write_unaligned(submix.add(SUBMIX_IS_SILENT_OFFSET), 0);
-                            }
+                        unsafe {
+                            core::ptr::write_unaligned(
+                                submix.add(SUBMIX_SILENT_FRAME_COUNT_OFFSET) as *mut u32,
+                                0,
+                            );
+                            core::ptr::write_unaligned(submix.add(SUBMIX_IS_SILENT_OFFSET), 0);
                         }
                     }
                 }
