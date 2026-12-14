@@ -100,6 +100,7 @@ static FN_ALLOC_SUBMIX_BUFFERS: AtomicUsize = AtomicUsize::new(0);
 
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static CONSUMERS_READY: AtomicBool = AtomicBool::new(false);
+static INJECT_AFTER_ORIG: AtomicBool = AtomicBool::new(false);
 static DETOUR_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static AUDIO_SLOT_LOCK: AtomicBool = AtomicBool::new(false);
 static CONSUMERS: AudioConsumersCell = AudioConsumersCell(UnsafeCell::new([None, None]));
@@ -192,13 +193,21 @@ impl RadioAudioHook {
 
         let m_mix = find_unique_in_spans(&spans, module.base, &SIG_SUBMIX_MIX, "SIG_SUBMIX_MIX")
             .map_err(HookError::SignatureMismatch)?;
-        let m_outputs = find_unique_in_spans(
+        let (inject_rva, inject_after_orig) = match find_unique_in_spans(
             &spans,
             module.base,
             &SIG_MIX_SUBMIX_OUTPUTS,
             "SIG_MIX_SUBMIX_OUTPUTS",
-        )
-        .map_err(HookError::SignatureMismatch)?;
+        ) {
+            Ok(m_outputs) => (m_outputs.rva as usize, false),
+            Err(outputs_err) => {
+                if let Some(dsp_rva) = resolve_process_dsp_from_mix(module, m_mix.rva as usize) {
+                    (dsp_rva, true)
+                } else {
+                    return Err(HookError::SignatureMismatch(outputs_err));
+                }
+            }
+        };
         let m_alloc = find_unique_in_spans(
             &spans,
             module.base,
@@ -222,7 +231,7 @@ impl RadioAudioHook {
                 "SIG_SUBMIX_MIX address overflow".to_owned(),
             ));
         };
-        let Some(mix_outputs_target) = module.base.checked_add(m_outputs.rva as usize) else {
+        let Some(mix_outputs_target) = module.base.checked_add(inject_rva) else {
             HOOK_INSTALLED.store(false, Ordering::Release);
             return Err(HookError::SignatureMismatch(
                 "SIG_MIX_SUBMIX_OUTPUTS address overflow".to_owned(),
@@ -248,6 +257,7 @@ impl RadioAudioHook {
         }
         ACTIVE_HW_COUNT.store(0, Ordering::Release);
         INJECTED_FRAMES.store(0, Ordering::Release);
+        INJECT_AFTER_ORIG.store(inject_after_orig, Ordering::Release);
         FN_ALLOC_SUBMIX_BUFFERS.store(alloc_buffers_addr, Ordering::Release);
 
         // Install audio consumers BEFORE creating/enabling any detour hooks.
@@ -482,68 +492,82 @@ unsafe extern "system" fn detour_submix_mix(
     unsafe { orig(submix, a2, a3, a4) }
 }
 
-unsafe extern "system" fn detour_mix_submix_outputs(
-    submix: *mut u8,
-    a2: usize,
-    a3: usize,
-    a4: usize,
-) -> usize {
-    let _in_flight = InFlightGuard::enter();
-    if ACTIVE_HW_COUNT.load(Ordering::Acquire) != 0
-        && is_readable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE)
+fn resolve_process_dsp_from_mix(module: &MappedGameModule, mix_rva: usize) -> Option<usize> {
+    // Inside `audMixerSubmix::Mix` (`0x04E59680`), offset `+0x77` is:
+    // `48 89 F1 E8 <rel32>` (`mov rcx, rsi; call audMixerSubmix::ProcessDSP`).
+    let call_site_rva = mix_rva.checked_add(0x77)?;
+    let call_site_addr = module.base.checked_add(call_site_rva)?;
+    if !is_readable_range(call_site_addr, 8) {
+        return None;
+    }
+    // SAFETY: `is_readable_range` verified 8 bytes at `call_site_addr`.
+    let insn = unsafe { core::slice::from_raw_parts(call_site_addr as *const u8, 8) };
+    if insn[..4] != [0x48, 0x89, 0xF1, 0xE8] {
+        return None;
+    }
+    let rel = i32::from_le_bytes([insn[4], insn[5], insn[6], insn[7]]);
+    let next_rva = call_site_rva.checked_add(8)?;
+    let dsp_rva = next_rva.checked_add_signed(rel as isize)?;
+    let dsp_addr = module.base.checked_add(dsp_rva)?;
+    if !is_readable_range(dsp_addr, 16) {
+        return None;
+    }
+    Some(dsp_rva)
+}
+
+#[inline]
+unsafe fn inject_custom_audio_if_active(submix: *mut u8) {
+    if ACTIVE_HW_COUNT.load(Ordering::Acquire) == 0
+        || !is_readable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE)
     {
-        // SAFETY: `is_readable_range` verified `[submix, submix + 0x820)` is readable.
-        let submix_id =
-            unsafe { core::ptr::read_unaligned(submix.add(SUBMIX_ID_OFFSET) as *const u32) };
-        if find_active_custom_for_submix(&RADIO_M_IDS, submix_id).is_some() {
-            let has_bufs =
-                unsafe { core::ptr::read_unaligned(submix.add(SUBMIX_HAS_MIX_BUFFERS_OFFSET)) };
-            let ptr0 = unsafe {
-                core::ptr::read_unaligned(submix.add(SUBMIX_MIX_BUF_PTRS_OFFSET) as *const *mut f32)
-            };
-            if has_bufs != 0 && is_valid_audio_buffer(ptr0) {
-                // SAFETY: `is_valid_audio_buffer` verified non-null, aligned, writable `[f32; 256]`.
-                let mono = unsafe { &mut *(ptr0 as *mut [f32; MIX_FRAME_SAMPLES]) };
-                mono.fill(0.0);
-            }
-        } else if let Some(custom_slot) = find_active_custom_for_submix(&RADIO_S_IDS, submix_id) {
-            let num_channels = unsafe {
-                core::ptr::read_unaligned(submix.add(SUBMIX_NUM_CHANNELS_OFFSET) as *const u32)
-            };
-            let ptr0 = unsafe {
-                core::ptr::read_unaligned(submix.add(SUBMIX_MIX_BUF_PTRS_OFFSET) as *const *mut f32)
-            };
-            let ptr1 = unsafe {
-                core::ptr::read_unaligned(
-                    submix.add(SUBMIX_MIX_BUF_PTRS_OFFSET + 8) as *const *mut f32
-                )
-            };
-            if num_channels >= 2
-                && are_planar_buffers_disjoint(ptr0, ptr1)
-                && is_valid_audio_buffer(ptr0)
-                && is_valid_audio_buffer(ptr1)
-            {
-                if let Some(_consumer_lock) = ConsumerLockGuard::try_acquire() {
-                    if CONSUMERS_READY.load(Ordering::Acquire) {
-                        // SAFETY: `_in_flight` is held, `_consumer_lock` guarantees exclusive
-                        // access without locks/allocs, `CONSUMERS_READY` is verified while held,
-                        // and `are_planar_buffers_disjoint` guarantees non-aliasing `[f32; 256]`.
-                        let consumers = unsafe { &mut *CONSUMERS.0.get() };
-                        let left = unsafe { &mut *(ptr0 as *mut [f32; MIX_FRAME_SAMPLES]) };
-                        let right = unsafe { &mut *(ptr1 as *mut [f32; MIX_FRAME_SAMPLES]) };
-                        if mix_or_passthrough(Some(custom_slot), consumers, left, right) {
-                            INJECTED_FRAMES.fetch_add(1, Ordering::Relaxed);
-                            if is_writable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE) {
-                                unsafe {
-                                    core::ptr::write_unaligned(
-                                        submix.add(SUBMIX_SILENT_FRAME_COUNT_OFFSET) as *mut u32,
-                                        0,
-                                    );
-                                    core::ptr::write_unaligned(
-                                        submix.add(SUBMIX_IS_SILENT_OFFSET),
-                                        0,
-                                    );
-                                }
+        return;
+    }
+    // SAFETY: `is_readable_range` verified `[submix, submix + 0x820)` is readable.
+    let submix_id =
+        unsafe { core::ptr::read_unaligned(submix.add(SUBMIX_ID_OFFSET) as *const u32) };
+    if find_active_custom_for_submix(&RADIO_M_IDS, submix_id).is_some() {
+        let has_bufs =
+            unsafe { core::ptr::read_unaligned(submix.add(SUBMIX_HAS_MIX_BUFFERS_OFFSET)) };
+        let ptr0 = unsafe {
+            core::ptr::read_unaligned(submix.add(SUBMIX_MIX_BUF_PTRS_OFFSET) as *const *mut f32)
+        };
+        if has_bufs != 0 && is_valid_audio_buffer(ptr0) {
+            // SAFETY: `is_valid_audio_buffer` verified non-null, aligned, writable `[f32; 256]`.
+            let mono = unsafe { &mut *(ptr0 as *mut [f32; MIX_FRAME_SAMPLES]) };
+            mono.fill(0.0);
+        }
+    } else if let Some(custom_slot) = find_active_custom_for_submix(&RADIO_S_IDS, submix_id) {
+        let num_channels = unsafe {
+            core::ptr::read_unaligned(submix.add(SUBMIX_NUM_CHANNELS_OFFSET) as *const u32)
+        };
+        let ptr0 = unsafe {
+            core::ptr::read_unaligned(submix.add(SUBMIX_MIX_BUF_PTRS_OFFSET) as *const *mut f32)
+        };
+        let ptr1 = unsafe {
+            core::ptr::read_unaligned(submix.add(SUBMIX_MIX_BUF_PTRS_OFFSET + 8) as *const *mut f32)
+        };
+        if num_channels >= 2
+            && are_planar_buffers_disjoint(ptr0, ptr1)
+            && is_valid_audio_buffer(ptr0)
+            && is_valid_audio_buffer(ptr1)
+        {
+            if let Some(_consumer_lock) = ConsumerLockGuard::try_acquire() {
+                if CONSUMERS_READY.load(Ordering::Acquire) {
+                    // SAFETY: `_in_flight` is held, `_consumer_lock` guarantees exclusive
+                    // access without locks/allocs, `CONSUMERS_READY` is verified while held,
+                    // and `are_planar_buffers_disjoint` guarantees non-aliasing `[f32; 256]`.
+                    let consumers = unsafe { &mut *CONSUMERS.0.get() };
+                    let left = unsafe { &mut *(ptr0 as *mut [f32; MIX_FRAME_SAMPLES]) };
+                    let right = unsafe { &mut *(ptr1 as *mut [f32; MIX_FRAME_SAMPLES]) };
+                    if mix_or_passthrough(Some(custom_slot), consumers, left, right) {
+                        INJECTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+                        if is_writable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE) {
+                            unsafe {
+                                core::ptr::write_unaligned(
+                                    submix.add(SUBMIX_SILENT_FRAME_COUNT_OFFSET) as *mut u32,
+                                    0,
+                                );
+                                core::ptr::write_unaligned(submix.add(SUBMIX_IS_SILENT_OFFSET), 0);
                             }
                         }
                     }
@@ -551,12 +575,31 @@ unsafe extern "system" fn detour_mix_submix_outputs(
             }
         }
     }
+}
+
+unsafe extern "system" fn detour_mix_submix_outputs(
+    submix: *mut u8,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> usize {
+    let _in_flight = InFlightGuard::enter();
+    let after_orig = INJECT_AFTER_ORIG.load(Ordering::Acquire);
+    if !after_orig {
+        unsafe { inject_custom_audio_if_active(submix) };
+    }
 
     let orig_addr = ORIG_MIX_SUBMIX_OUTPUTS.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        return 0;
+    let ret = if orig_addr == 0 {
+        0
+    } else {
+        // SAFETY: `orig_addr` is the valid MinHook trampoline for the hooked submix method.
+        let orig: SubmixMethodFn = unsafe { core::mem::transmute(orig_addr) };
+        unsafe { orig(submix, a2, a3, a4) }
+    };
+
+    if after_orig {
+        unsafe { inject_custom_audio_if_active(submix) };
     }
-    // SAFETY: `orig_addr` is the valid MinHook trampoline for `audMixerSubmix::MixSubmixOutputs`.
-    let orig: SubmixMethodFn = unsafe { core::mem::transmute(orig_addr) };
-    unsafe { orig(submix, a2, a3, a4) }
+    ret
 }
