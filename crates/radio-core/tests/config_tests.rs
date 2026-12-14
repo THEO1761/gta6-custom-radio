@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use radio_core::config::{ConfigWatcher, ControlsConfig, PlaybackMode, RadioConfig};
+use radio_core::config::{ConfigWatcher, ControlsConfig, PlaybackMode, RadioConfig, StationConfig};
 
 struct TempDir {
     path: PathBuf,
@@ -229,4 +229,53 @@ fn test_watcher_throttles_within_one_second_and_supports_poll_reload_now() {
         .expect("valid TOML");
     assert!((updated.master_volume - 1.75).abs() < f32::EPSILON);
     assert_eq!(updated.log_level, "debug");
+}
+
+#[test]
+fn test_save_and_reload_round_trip() {
+    let dir = TempDir::new("save_round_trip");
+    let path = dir.join("nested").join("custom_radio.toml");
+
+    let cfg = RadioConfig {
+        enabled: false,
+        log_level: "debug".to_owned(),
+        master_volume: 3.5, // should normalize to 2.0
+        default_mode: PlaybackMode::RepeatOne,
+        stations: vec![StationConfig {
+            id: "vice".to_owned(),
+            name: "Vice FM".to_owned(),
+            folder: "CustomRadio/ViceFM".to_owned(),
+            icon: "CustomRadio/ViceFM/cover.png".to_owned(),
+            mode: PlaybackMode::Sequential,
+            volume: -0.25, // should normalize to 0.0
+            enabled: true,
+        }],
+        controls: ControlsConfig {
+            next_track_key: vec!["F8".to_owned()],
+            global_media_keys: true,
+            ..ControlsConfig::default()
+        },
+    };
+
+    let serialized = cfg.to_toml_string().expect("serialize config to TOML");
+    assert!(serialized.contains("Vice FM"));
+
+    cfg.save(&path).expect("save config atomically");
+    assert!(path.is_file());
+    assert!(!dir.join("nested").join("custom_radio.toml.tmp").exists());
+
+    let reloaded_clamped = RadioConfig::load_or_default(&path).expect("reload normalized config");
+    assert!((reloaded_clamped.master_volume - 2.0).abs() < f32::EPSILON);
+    assert!((reloaded_clamped.stations[0].volume - 0.0).abs() < f32::EPSILON);
+
+    // Overwrite existing file cleanly via second save.
+    let mut cfg2 = cfg.clone();
+    cfg2.master_volume = 1.25;
+    cfg2.stations[0].volume = 0.85;
+    cfg2.save(&path)
+        .expect("overwrite existing config atomically");
+    assert!(!dir.join("nested").join("custom_radio.toml.tmp").exists());
+
+    let reloaded = RadioConfig::load_or_default(&path).expect("reload saved config");
+    assert_eq!(reloaded, cfg2);
 }

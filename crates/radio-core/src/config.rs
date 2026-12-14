@@ -2,16 +2,16 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Track playback ordering mode for a radio station.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackMode {
     Sequential,
@@ -21,7 +21,7 @@ pub enum PlaybackMode {
 }
 
 /// Configuration for a single user-defined custom radio station.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct StationConfig {
     pub id: String,
@@ -48,7 +48,7 @@ impl Default for StationConfig {
 }
 
 /// Remappable gamepad chords and keyboard shortcuts (spec §4.4).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ControlsConfig {
     pub next_track_pad: String,
@@ -103,7 +103,7 @@ impl Default for ControlsConfig {
 }
 
 /// Top-level `custom_radio.toml` configuration.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RadioConfig {
     pub enabled: bool,
@@ -127,20 +127,22 @@ impl Default for RadioConfig {
     }
 }
 
-/// Errors returned when reading or parsing `custom_radio.toml`.
+/// Errors returned when reading, parsing, serializing, or saving `custom_radio.toml`.
 #[derive(Debug)]
 pub enum ConfigError {
     Io { path: PathBuf, source: io::Error },
     Parse { source: toml::de::Error },
+    Serialize { source: toml::ser::Error },
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => {
-                write!(f, "failed to read config '{}': {source}", path.display())
+                write!(f, "config I/O error at '{}': {source}", path.display())
             }
             Self::Parse { source } => write!(f, "failed to parse config TOML: {source}"),
+            Self::Serialize { source } => write!(f, "failed to serialize config TOML: {source}"),
         }
     }
 }
@@ -150,6 +152,7 @@ impl std::error::Error for ConfigError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Parse { source } => Some(source),
+            Self::Serialize { source } => Some(source),
         }
     }
 }
@@ -162,6 +165,59 @@ impl RadioConfig {
             toml::from_str(clean).map_err(|source| ConfigError::Parse { source })?;
         cfg.normalize();
         Ok(cfg)
+    }
+
+    /// Serializes a normalized copy of this configuration to pretty TOML.
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        let mut normalized = self.clone();
+        normalized.normalize();
+        toml::to_string_pretty(&normalized).map_err(|source| ConfigError::Serialize { source })
+    }
+
+    /// Atomically writes this configuration to `path` via a sibling `<name>.tmp` file.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let toml_str = self.to_toml_string()?;
+        let file_name = path.file_name().ok_or_else(|| ConfigError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "config path has no file name"),
+        })?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+
+        let mut tmp_name = file_name.to_os_string();
+        tmp_name.push(".tmp");
+        let tmp_path = path.with_file_name(tmp_name);
+
+        let write_result = (|| -> io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(toml_str.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(source) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io {
+                path: tmp_path,
+                source,
+            });
+        }
+
+        if let Err(source) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+
+        Ok(())
     }
 
     /// Loads `custom_radio.toml` from `path`, returning `Ok(RadioConfig::default())` if absent.
