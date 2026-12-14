@@ -11,8 +11,9 @@ static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 use game_hooks::audio_hook::HookError;
 use game_hooks::hud_hook::{
     detect_system_cjk_support, format_artist_with_banner, is_cjk_lang_id, mode_banner_tag,
-    monotonic_now_ms, sanitize_for_locale, HudMetadataHook, BANNER_DURATION_MS, RELOAD_BANNER_TAG,
-    SIG_LOCALISED_STRING_GET,
+    monotonic_now_ms, sanitize_for_locale, HudMetadataHook, BANNER_DURATION_MS,
+    CUSTOM_ARTIST_HASHES, CUSTOM_TITLE_HASHES, RELOAD_BANNER_TAG, SIG_CALL_GET_TRACK_ARTIST_HASH,
+    SIG_CALL_GET_TRACK_TITLE_HASH, SIG_CTEXT_GET_BY_HASH, SIG_LOCALISED_STRING_GET,
 };
 use game_hooks::sigscan::{count_matches, parse_pe64_sections, scan_bytes};
 use radio_core::config::{PlaybackMode, StationConfig};
@@ -168,6 +169,52 @@ fn test_localised_string_get_signature_unique_in_local_binary() {
     let rva = text.virtual_address as u64 + off as u64;
     assert_eq!(rva, 0x0150_47C0);
     assert_eq!(SIG_LOCALISED_STRING_GET.known_rva_v1021 as u64, 0x0150_47C0);
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_CTEXT_GET_BY_HASH),
+        1,
+        "SIG_CTEXT_GET_BY_HASH must match exactly once in .text"
+    );
+    let ctext_off = scan_bytes(&text_bytes, &SIG_CTEXT_GET_BY_HASH).expect("ctext sig missing");
+    assert_eq!(text.virtual_address as u64 + ctext_off as u64, 0x0375_D280);
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_CALL_GET_TRACK_TITLE_HASH),
+        1,
+        "SIG_CALL_GET_TRACK_TITLE_HASH must match exactly once in .text"
+    );
+    let title_call_off =
+        scan_bytes(&text_bytes, &SIG_CALL_GET_TRACK_TITLE_HASH).expect("title call sig missing");
+    let title_call_rva = text.virtual_address as u64 + title_call_off as u64;
+    assert_eq!(title_call_rva, 0x04BF_3A3E);
+    let title_rel = i32::from_le_bytes(
+        text_bytes[title_call_off + 1..title_call_off + 5]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        (title_call_rva as i64 + 5 + title_rel as i64) as u64,
+        0x04C0_BBD0
+    );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_CALL_GET_TRACK_ARTIST_HASH),
+        1,
+        "SIG_CALL_GET_TRACK_ARTIST_HASH must match exactly once in .text"
+    );
+    let artist_call_off =
+        scan_bytes(&text_bytes, &SIG_CALL_GET_TRACK_ARTIST_HASH).expect("artist call sig missing");
+    let artist_call_rva = text.virtual_address as u64 + artist_call_off as u64;
+    assert_eq!(artist_call_rva, 0x04BF_39DE);
+    let artist_rel = i32::from_le_bytes(
+        text_bytes[artist_call_off + 1..artist_call_off + 5]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        (artist_call_rva as i64 + 5 + artist_rel as i64) as u64,
+        0x04C0_BD00
+    );
 }
 
 #[test]
@@ -753,6 +800,178 @@ fn test_concurrent_ui_reader_and_writer_stress() {
             }
         });
     });
+
+    drop(hook);
+    unsafe {
+        VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE);
+    }
+}
+
+#[test]
+fn test_minhook_detour_ctext_and_track_title_artist_hashes() {
+    use core::ffi::c_void;
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+    };
+
+    let _serial = HOOK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let image_size = 0x4000usize;
+    let pe_template =
+        build_synthetic_pe64_image(image_size, &[(b".text\0\0\0", 0x1000, 0x2000, 0x6000_0020)]);
+
+    let base = unsafe {
+        VirtualAlloc(
+            core::ptr::null(),
+            image_size,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_EXECUTE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(base, 0);
+
+    let loc_rva = 0x1100usize;
+    let ctext_rva = 0x1300usize;
+    let title_call_rva = 0x1500usize;
+    let artist_call_rva = 0x1600usize;
+    let title_fn_rva = 0x1800usize;
+    let artist_fn_rva = 0x1900usize;
+
+    unsafe {
+        let code = core::slice::from_raw_parts_mut(base as *mut u8, image_size);
+        code.copy_from_slice(&pe_template);
+
+        // 1. SIG_LOCALISED_STRING_GET at loc_rva
+        code[loc_rva..loc_rva + SIG_LOCALISED_STRING_GET.bytes.len()]
+            .copy_from_slice(SIG_LOCALISED_STRING_GET.bytes);
+        let loc_helper = loc_rva + 0x80;
+        let loc_rel = (loc_helper as isize) - ((loc_rva + 0x10) as isize);
+        code[loc_rva + 0x0C..loc_rva + 0x10].copy_from_slice(&(loc_rel as i32).to_le_bytes());
+        code[loc_helper] = 0xC3;
+        code[loc_rva + 0x20] = 0x00;
+        let loc_epilogue = [
+            0x48, 0x8B, 0x46, 0x10, 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5E, 0xC3,
+        ];
+        code[loc_rva + 0x21..loc_rva + 0x21 + loc_epilogue.len()].copy_from_slice(&loc_epilogue);
+        code[loc_rva + 0x36..loc_rva + 0x36 + loc_epilogue.len()].copy_from_slice(&loc_epilogue);
+
+        // 2. SIG_CTEXT_GET_BY_HASH at ctext_rva: calls helper returning 0 -> returns NULL for stock hashes
+        code[ctext_rva..ctext_rva + SIG_CTEXT_GET_BY_HASH.bytes.len()]
+            .copy_from_slice(SIG_CTEXT_GET_BY_HASH.bytes);
+        let ctext_helper = ctext_rva + 0x80;
+        let ctext_rel = (ctext_helper as isize) - ((ctext_rva + 0x11) as isize);
+        code[ctext_rva + 0x0D..ctext_rva + 0x11].copy_from_slice(&(ctext_rel as i32).to_le_bytes());
+        // helper: xor eax, eax; ret
+        code[ctext_helper..ctext_helper + 3].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+        // At ctext_rva + 0x3F (target of `jz +0x29` from +0x14): mov rax, rsi; add rsp, 0x40; pop rbx; pop rdi; pop rsi; ret
+        let ctext_ret = [
+            0x48, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x40, 0x5B, 0x5F, 0x5E, 0xC3,
+        ];
+        code[ctext_rva + 0x3F..ctext_rva + 0x3F + ctext_ret.len()].copy_from_slice(&ctext_ret);
+
+        // 3. SIG_CALL_GET_TRACK_TITLE_HASH at title_call_rva -> rel32 to title_fn_rva
+        code[title_call_rva..title_call_rva + SIG_CALL_GET_TRACK_TITLE_HASH.bytes.len()]
+            .copy_from_slice(SIG_CALL_GET_TRACK_TITLE_HASH.bytes);
+        let title_rel = (title_fn_rva as isize) - ((title_call_rva + 5) as isize);
+        code[title_call_rva + 1..title_call_rva + 5]
+            .copy_from_slice(&(title_rel as i32).to_le_bytes());
+
+        // 4. SIG_CALL_GET_TRACK_ARTIST_HASH at artist_call_rva -> rel32 to artist_fn_rva
+        code[artist_call_rva..artist_call_rva + SIG_CALL_GET_TRACK_ARTIST_HASH.bytes.len()]
+            .copy_from_slice(SIG_CALL_GET_TRACK_ARTIST_HASH.bytes);
+        let artist_rel = (artist_fn_rva as isize) - ((artist_call_rva + 5) as isize);
+        code[artist_call_rva + 1..artist_call_rva + 5]
+            .copy_from_slice(&(artist_rel as i32).to_le_bytes());
+
+        // Synthetic target functions for GetRadioTrackTitleHash / GetRadioTrackArtistHash:
+        // `mov eax, dword ptr [rcx]; nop*12; ret` (>= 16 bytes for MinHook trampoline).
+        let stub_fn: [u8; 16] = [
+            0x8B, 0x01, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0xC3,
+        ];
+        code[title_fn_rva..title_fn_rva + stub_fn.len()].copy_from_slice(&stub_fn);
+        code[artist_fn_rva..artist_fn_rva + stub_fn.len()].copy_from_slice(&stub_fn);
+    }
+
+    let hook = HudMetadataHook::install(base, image_size)
+        .expect("HudMetadataHook::install with all 4 hooks should succeed");
+    assert!(hook.has_ctext_hook());
+    assert!(hook.has_track_hash_hooks());
+
+    hook.set_cjk_supported(true);
+    hook.bind_slot_hashes(
+        0,
+        0x8F99_89F8,
+        Some(CUSTOM_TITLE_HASHES[0]),
+        Some(CUSTOM_ARTIST_HASHES[0]),
+    );
+    let meta = TrackMeta {
+        title: "晴天".to_owned(),
+        artist: "周杰伦".to_owned(),
+    };
+    let banner = Some((
+        mode_banner_tag(PlaybackMode::Shuffle),
+        monotonic_now_ms() + 5_000,
+    ));
+    hook.update_slot_display(0, "自定义电台 1", &meta, banner);
+
+    let ctext_fn: unsafe extern "C" fn(*mut u64, u32, u8) -> *const c_char =
+        unsafe { core::mem::transmute(base + ctext_rva) };
+    let title_hash_fn: unsafe extern "C" fn(*const c_void) -> u32 =
+        unsafe { core::mem::transmute(base + title_fn_rva) };
+    let artist_hash_fn: unsafe extern "C" fn(*const c_void) -> u32 =
+        unsafe { core::mem::transmute(base + artist_fn_rva) };
+
+    let mut dummy_slot_key: u64 = 0;
+    let zero_handle: u32 = 0;
+    let stock_handle: u32 = 0x1234_5678;
+
+    unsafe {
+        // 1. CText_GetByHash resolves custom station name directly by station hash.
+        let st_ptr = ctext_fn(&mut dummy_slot_key, 0x8F99_89F8, 0);
+        assert!(!st_ptr.is_null());
+        assert_eq!(CStr::from_ptr(st_ptr).to_str().unwrap(), "自定义电台 1");
+
+        // Unbound stock hash passes through to original CText_GetByHash (returns NULL in stub).
+        assert!(ctext_fn(&mut dummy_slot_key, 0xDEAD_BEEF, 0).is_null());
+
+        // 2. When not tuned to a custom slot, orig==0 stays 0.
+        assert_eq!(title_hash_fn((&zero_handle as *const u32).cast()), 0);
+        assert_eq!(artist_hash_fn((&zero_handle as *const u32).cast()), 0);
+
+        // 3. When tuned to custom slot 0, orig==0 yields sentinel hashes, while stock non-zero passes through.
+        hook.set_active_custom_slot(Some(0));
+        assert_eq!(
+            title_hash_fn((&stock_handle as *const u32).cast()),
+            0x1234_5678
+        );
+        assert_eq!(
+            artist_hash_fn((&stock_handle as *const u32).cast()),
+            0x1234_5678
+        );
+
+        let title_hash = title_hash_fn((&zero_handle as *const u32).cast());
+        let artist_hash = artist_hash_fn((&zero_handle as *const u32).cast());
+        assert_eq!(title_hash, CUSTOM_TITLE_HASHES[0]);
+        assert_eq!(artist_hash, CUSTOM_ARTIST_HASHES[0]);
+
+        // 4. Feeding those returned sentinel hashes back into CText_GetByHash yields live title & artist+banner!
+        let title_ptr = ctext_fn(&mut dummy_slot_key, title_hash, 0);
+        let artist_ptr = ctext_fn(&mut dummy_slot_key, artist_hash, 0);
+        assert!(!title_ptr.is_null());
+        assert!(!artist_ptr.is_null());
+        assert_eq!(CStr::from_ptr(title_ptr).to_str().unwrap(), "晴天");
+        assert_eq!(
+            CStr::from_ptr(artist_ptr).to_str().unwrap(),
+            "[随机] 周杰伦"
+        );
+    }
+
+    let (ctext_hits, track_hits) = hook.override_hit_counts();
+    assert_eq!(ctext_hits, 3);
+    assert_eq!(track_hits, 2);
 
     drop(hook);
     unsafe {

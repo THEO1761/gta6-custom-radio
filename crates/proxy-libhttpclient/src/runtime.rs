@@ -11,7 +11,7 @@ use game_hooks::sigscan::find_game_module;
 use game_hooks::stations::{ActivatedSlots, HookStatus, ResolvedGlobals, StationTableHook};
 use game_hooks::{
     mode_banner_tag, monotonic_now_ms, HudMetadataHook, StockSkipController, BANNER_DURATION_MS,
-    RELOAD_BANNER_TAG,
+    CUSTOM_ARTIST_HASHES, CUSTOM_TITLE_HASHES, RELOAD_BANNER_TAG,
 };
 use input_mapper::{InputBindings, InputRunner, RadioAction};
 use radio_core::config::{ConfigWatcher, RadioConfig, StationConfig};
@@ -104,7 +104,12 @@ impl RuntimeController {
             let newly_bound = !self.bound_slots[idx];
             if newly_bound || force_refresh {
                 if let Some(hud) = &self.hud {
-                    hud.bind_slot_hashes(idx, slot.name_hash, None, None);
+                    hud.bind_slot_hashes(
+                        idx,
+                        slot.name_hash,
+                        Some(CUSTOM_TITLE_HASHES[idx]),
+                        Some(CUSTOM_ARTIST_HASHES[idx]),
+                    );
                 }
                 self.bound_slots[idx] = true;
                 self.push_slot_display(idx, banner_tag);
@@ -648,11 +653,13 @@ pub fn run_mod_runtime(config_path: PathBuf) {
 
     match HudMetadataHook::install(module.base, module.image_size) {
         Ok(hud) => {
+            let has_ctext = hud.has_ctext_hook();
+            let has_track_hashes = hud.has_track_hash_hooks();
             ctrl.attach_hud(hud, &activated);
             log_line(
                 LogLevel::Info,
                 &format!(
-                    "installed native fwLocalisedString::GetString HUD metadata hook ({} slot(s) bound)",
+                    "installed native HUD metadata hooks (fwLocalisedString=true, CText_GetByHash={has_ctext}, track_title_artist_hash={has_track_hashes}, {} slot(s) bound)",
                     activated.slots.len()
                 ),
             );
@@ -718,6 +725,8 @@ pub fn run_mod_runtime(config_path: PathBuf) {
     let mut prev_mapping = [None; 8];
     let mut prev_active_slot: Option<usize> = None;
     let mut logged_first_injected = false;
+    let mut logged_first_ctext_hit = false;
+    let mut logged_first_track_hash_hit = false;
 
     loop {
         let raw_mapping = hook.poll_active_hardware_slots(activated.mgr_ptr, &activated);
@@ -737,6 +746,9 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             None
         };
         if active_slot != prev_active_slot {
+            if let Some(hud) = &ctrl.hud {
+                hud.set_active_custom_slot(active_slot);
+            }
             match active_slot {
                 Some(slot_idx) => {
                     let name = ctrl
@@ -756,6 +768,23 @@ pub fn run_mod_runtime(config_path: PathBuf) {
                 }
             }
             prev_active_slot = active_slot;
+        }
+        if let Some(hud) = &ctrl.hud {
+            let (ctext_hits, track_hits) = hud.override_hit_counts();
+            if !logged_first_ctext_hit && ctext_hits > 0 {
+                logged_first_ctext_hit = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!("HUD CText_GetByHash override active (hits={ctext_hits})"),
+                );
+            }
+            if !logged_first_track_hash_hit && track_hits > 0 {
+                logged_first_track_hash_hit = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!("HUD track title/artist hash override active (hits={track_hits})"),
+                );
+            }
         }
 
         if !logged_first_injected {
