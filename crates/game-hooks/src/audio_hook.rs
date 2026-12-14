@@ -100,8 +100,52 @@ static FN_ALLOC_SUBMIX_BUFFERS: AtomicUsize = AtomicUsize::new(0);
 
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static CONSUMERS_READY: AtomicBool = AtomicBool::new(false);
-static AUDIO_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static DETOUR_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_SLOT_LOCK: AtomicBool = AtomicBool::new(false);
 static CONSUMERS: AudioConsumersCell = AudioConsumersCell(UnsafeCell::new([None, None]));
+
+struct InFlightGuard;
+
+impl InFlightGuard {
+    #[inline]
+    fn enter() -> Self {
+        DETOUR_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for InFlightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        DETOUR_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct ConsumerLockGuard;
+
+impl ConsumerLockGuard {
+    #[inline]
+    fn try_acquire() -> Option<Self> {
+        AUDIO_SLOT_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+            .then_some(Self)
+    }
+}
+
+impl Drop for ConsumerLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        AUDIO_SLOT_LOCK.store(false, Ordering::Release);
+    }
+}
+
+/// Returns `true` iff two 256-sample `f32` planar channel buffers are separated by at least
+/// `256 * size_of::<f32>()` (`1024`) bytes so creating dual `&mut [f32; 256]` slices cannot alias.
+#[inline]
+pub fn are_planar_buffers_disjoint(ptr0: *const f32, ptr1: *const f32) -> bool {
+    (ptr0 as usize).abs_diff(ptr1 as usize) >= MIX_FRAME_SAMPLES * core::mem::size_of::<f32>()
+}
 
 /// Lock-free, zero-allocation PCM mixing helper called from the audio thread or offline tests.
 ///
@@ -221,7 +265,7 @@ impl RadioAudioHook {
         } {
             Ok(ptr) => ptr as usize,
             Err(err) => {
-                clear_consumers_and_release();
+                teardown_hooks(None, None);
                 return Err(HookError::DetourFailed(format!(
                     "create_hook(Mix) failed: {err:?}"
                 )));
@@ -237,11 +281,7 @@ impl RadioAudioHook {
         } {
             Ok(ptr) => ptr as usize,
             Err(err) => {
-                unsafe {
-                    let _ = MinHook::remove_hook(submix_mix_target as *mut c_void);
-                }
-                ORIG_SUBMIX_MIX.store(0, Ordering::Release);
-                clear_consumers_and_release();
+                teardown_hooks(Some(submix_mix_target), None);
                 return Err(HookError::DetourFailed(format!(
                     "create_hook(MixSubmixOutputs) failed: {err:?}"
                 )));
@@ -250,27 +290,14 @@ impl RadioAudioHook {
         ORIG_MIX_SUBMIX_OUTPUTS.store(orig_outputs, Ordering::Release);
 
         if let Err(err) = unsafe { MinHook::enable_hook(submix_mix_target as *mut c_void) } {
-            unsafe {
-                let _ = MinHook::remove_hook(mix_outputs_target as *mut c_void);
-                let _ = MinHook::remove_hook(submix_mix_target as *mut c_void);
-            }
-            ORIG_SUBMIX_MIX.store(0, Ordering::Release);
-            ORIG_MIX_SUBMIX_OUTPUTS.store(0, Ordering::Release);
-            clear_consumers_and_release();
+            teardown_hooks(Some(submix_mix_target), Some(mix_outputs_target));
             return Err(HookError::DetourFailed(format!(
                 "enable_hook(Mix) failed: {err:?}"
             )));
         }
 
         if let Err(err) = unsafe { MinHook::enable_hook(mix_outputs_target as *mut c_void) } {
-            unsafe {
-                let _ = MinHook::disable_hook(submix_mix_target as *mut c_void);
-                let _ = MinHook::remove_hook(mix_outputs_target as *mut c_void);
-                let _ = MinHook::remove_hook(submix_mix_target as *mut c_void);
-            }
-            ORIG_SUBMIX_MIX.store(0, Ordering::Release);
-            ORIG_MIX_SUBMIX_OUTPUTS.store(0, Ordering::Release);
-            clear_consumers_and_release();
+            teardown_hooks(Some(submix_mix_target), Some(mix_outputs_target));
             return Err(HookError::DetourFailed(format!(
                 "enable_hook(MixSubmixOutputs) failed: {err:?}"
             )));
@@ -306,44 +333,65 @@ impl RadioAudioHook {
 
 impl Drop for RadioAudioHook {
     fn drop(&mut self) {
-        ACTIVE_HW_COUNT.store(0, Ordering::Release);
-        CONSUMERS_READY.store(false, Ordering::Release);
-        for slot in &HW_SLOT_TO_CUSTOM {
-            slot.store(-1, Ordering::Release);
-        }
-
-        unsafe {
-            let _ = MinHook::disable_hook(self.mix_outputs_target as *mut c_void);
-            let _ = MinHook::disable_hook(self.submix_mix_target as *mut c_void);
-            let _ = MinHook::remove_hook(self.mix_outputs_target as *mut c_void);
-            let _ = MinHook::remove_hook(self.submix_mix_target as *mut c_void);
-        }
-
-        ORIG_SUBMIX_MIX.store(0, Ordering::Release);
-        ORIG_MIX_SUBMIX_OUTPUTS.store(0, Ordering::Release);
-        clear_consumers_and_release();
+        teardown_hooks(Some(self.submix_mix_target), Some(self.mix_outputs_target));
     }
 }
 
-fn clear_consumers_and_release() {
+fn teardown_hooks(submix_mix_target: Option<usize>, mix_outputs_target: Option<usize>) {
     CONSUMERS_READY.store(false, Ordering::Release);
-    for attempt in 0..2000 {
-        if !AUDIO_IN_FLIGHT.load(Ordering::Acquire) {
-            break;
-        }
-        if attempt < 1000 {
-            core::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
+    ACTIVE_HW_COUNT.store(0, Ordering::Release);
+    for idx in 0..SUBMIX_SLOT_COUNT {
+        HW_SLOT_TO_CUSTOM[idx].store(-1, Ordering::Release);
+        RADIO_M_IDS[idx].store(-1, Ordering::Release);
+        RADIO_S_IDS[idx].store(-1, Ordering::Release);
+    }
+
+    if let Some(target) = mix_outputs_target {
+        unsafe {
+            let _ = MinHook::disable_hook(target as *mut c_void);
         }
     }
-    if !AUDIO_IN_FLIGHT.load(Ordering::Acquire) {
-        // SAFETY: Hooks are disabled, `CONSUMERS_READY` is false, and no audio callback is in flight.
+    if let Some(target) = submix_mix_target {
+        unsafe {
+            let _ = MinHook::disable_hook(target as *mut c_void);
+        }
+    }
+
+    for _ in 0..1000 {
+        if DETOUR_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    for _ in 0..100 {
+        if DETOUR_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    if DETOUR_IN_FLIGHT.load(Ordering::Acquire) == 0 && !AUDIO_SLOT_LOCK.load(Ordering::Acquire) {
+        if let Some(target) = mix_outputs_target {
+            unsafe {
+                let _ = MinHook::remove_hook(target as *mut c_void);
+            }
+        }
+        if let Some(target) = submix_mix_target {
+            unsafe {
+                let _ = MinHook::remove_hook(target as *mut c_void);
+            }
+        }
+        ORIG_SUBMIX_MIX.store(0, Ordering::Release);
+        ORIG_MIX_SUBMIX_OUTPUTS.store(0, Ordering::Release);
+        FN_ALLOC_SUBMIX_BUFFERS.store(0, Ordering::Release);
+
+        // SAFETY: Hooks are disabled, `DETOUR_IN_FLIGHT == 0`, `CONSUMERS_READY == false`,
+        // and `AUDIO_SLOT_LOCK == false`, so no audio thread can read `CONSUMERS` or trampolines.
         unsafe {
             *CONSUMERS.0.get() = [None, None];
         }
+        HOOK_INSTALLED.store(false, Ordering::Release);
     }
-    HOOK_INSTALLED.store(false, Ordering::Release);
 }
 
 #[inline]
@@ -378,6 +426,7 @@ unsafe extern "system" fn detour_submix_mix(
     a3: usize,
     a4: usize,
 ) -> usize {
+    let _in_flight = InFlightGuard::enter();
     if ACTIVE_HW_COUNT.load(Ordering::Acquire) != 0
         && is_readable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE)
     {
@@ -439,6 +488,7 @@ unsafe extern "system" fn detour_mix_submix_outputs(
     a3: usize,
     a4: usize,
 ) -> usize {
+    let _in_flight = InFlightGuard::enter();
     if ACTIVE_HW_COUNT.load(Ordering::Acquire) != 0
         && is_readable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE)
     {
@@ -469,31 +519,32 @@ unsafe extern "system" fn detour_mix_submix_outputs(
                 )
             };
             if num_channels >= 2
-                && ptr0 != ptr1
+                && are_planar_buffers_disjoint(ptr0, ptr1)
                 && is_valid_audio_buffer(ptr0)
                 && is_valid_audio_buffer(ptr1)
-                && CONSUMERS_READY.load(Ordering::Acquire)
-                && AUDIO_IN_FLIGHT
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
             {
-                // SAFETY: `CONSUMERS_READY` is true, `AUDIO_IN_FLIGHT` guarantees exclusive access
-                // without locks or allocations, and `ptr0`/`ptr1` are disjoint writable `[f32; 256]`.
-                let consumers = unsafe { &mut *CONSUMERS.0.get() };
-                let left = unsafe { &mut *(ptr0 as *mut [f32; MIX_FRAME_SAMPLES]) };
-                let right = unsafe { &mut *(ptr1 as *mut [f32; MIX_FRAME_SAMPLES]) };
-                let injected = mix_or_passthrough(Some(custom_slot), consumers, left, right);
-                AUDIO_IN_FLIGHT.store(false, Ordering::Release);
-
-                if injected {
-                    INJECTED_FRAMES.fetch_add(1, Ordering::Relaxed);
-                    if is_writable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE) {
-                        unsafe {
-                            core::ptr::write_unaligned(
-                                submix.add(SUBMIX_SILENT_FRAME_COUNT_OFFSET) as *mut u32,
-                                0,
-                            );
-                            core::ptr::write_unaligned(submix.add(SUBMIX_IS_SILENT_OFFSET), 0);
+                if let Some(_consumer_lock) = ConsumerLockGuard::try_acquire() {
+                    if CONSUMERS_READY.load(Ordering::Acquire) {
+                        // SAFETY: `_in_flight` is held, `_consumer_lock` guarantees exclusive
+                        // access without locks/allocs, `CONSUMERS_READY` is verified while held,
+                        // and `are_planar_buffers_disjoint` guarantees non-aliasing `[f32; 256]`.
+                        let consumers = unsafe { &mut *CONSUMERS.0.get() };
+                        let left = unsafe { &mut *(ptr0 as *mut [f32; MIX_FRAME_SAMPLES]) };
+                        let right = unsafe { &mut *(ptr1 as *mut [f32; MIX_FRAME_SAMPLES]) };
+                        if mix_or_passthrough(Some(custom_slot), consumers, left, right) {
+                            INJECTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+                            if is_writable_range(submix as usize, SUBMIX_STRUCT_MIN_SIZE) {
+                                unsafe {
+                                    core::ptr::write_unaligned(
+                                        submix.add(SUBMIX_SILENT_FRAME_COUNT_OFFSET) as *mut u32,
+                                        0,
+                                    );
+                                    core::ptr::write_unaligned(
+                                        submix.add(SUBMIX_IS_SILENT_OFFSET),
+                                        0,
+                                    );
+                                }
+                            }
                         }
                     }
                 }

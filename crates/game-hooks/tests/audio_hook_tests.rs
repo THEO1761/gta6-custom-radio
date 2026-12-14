@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use game_hooks::audio_hook::{
-    mix_or_passthrough, HookError, RadioAudioHook, SIG_ALLOC_SUBMIX_BUFFERS,
-    SIG_MIX_SUBMIX_OUTPUTS, SIG_SUBMIX_MIX,
+    are_planar_buffers_disjoint, mix_or_passthrough, HookError, RadioAudioHook,
+    SIG_ALLOC_SUBMIX_BUFFERS, SIG_MIX_SUBMIX_OUTPUTS, SIG_SUBMIX_MIX,
 };
 use game_hooks::sigscan::{count_matches, parse_pe64_sections, scan_bytes, MappedGameModule};
 use radio_core::decoder::AudioPipeline;
@@ -384,8 +384,49 @@ fn test_minhook_detours_mute_radio_m_and_inject_radio_s() {
         "expected ramped PCM amplitude > 0.4, got {peak_after}"
     );
 
+    // Verify overlapping L/R planar buffers (abs_diff < 1024) are rejected safely without aliasing.
+    let mut overlap_buf = vec![0.33f32; 512];
+    let overlap_ptr0 = overlap_buf.as_mut_ptr();
+    let overlap_ptr1 = unsafe { overlap_buf.as_mut_ptr().add(128) }; // 512 bytes apart (< 1024)
+    assert!(!are_planar_buffers_disjoint(overlap_ptr0, overlap_ptr1));
+    radio_s_buf[0x670..0x678].copy_from_slice(&(overlap_ptr0 as usize).to_le_bytes());
+    radio_s_buf[0x678..0x680].copy_from_slice(&(overlap_ptr1 as usize).to_le_bytes());
+    let frames_before_overlap = hook.injected_frame_count();
+    unsafe {
+        mix_outputs_fn(radio_s_buf.as_mut_ptr());
+    }
+    assert_eq!(
+        hook.injected_frame_count(),
+        frames_before_overlap,
+        "overlapping planar buffers must be rejected"
+    );
+    assert!(
+        overlap_buf.iter().all(|&s| (s - 0.33).abs() < f32::EPSILON),
+        "overlapping planar buffer memory must remain untouched"
+    );
+
     drop(hook);
+
+    // Re-installing after Drop verifies DETOUR_IN_FLIGHT drained to 0, hooks were removed, and HOOK_INSTALLED reset.
+    let (_pipe_reinstall, cons_reinstall) = AudioPipeline::spawn();
+    let hook2 = RadioAudioHook::install(&module, &submix_slots, [Some(cons_reinstall), None])
+        .expect("re-install after Drop must succeed cleanly once DETOUR_IN_FLIGHT == 0");
+    drop(hook2);
+
     unsafe {
         VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE);
     }
+}
+
+#[test]
+fn test_are_planar_buffers_disjoint_boundaries() {
+    let buf = [0.0f32; 512];
+    let p0 = buf.as_ptr();
+    assert!(!are_planar_buffers_disjoint(p0, p0));
+    assert!(!are_planar_buffers_disjoint(p0, unsafe { p0.add(1) }));
+    assert!(!are_planar_buffers_disjoint(p0, unsafe { p0.add(128) }));
+    assert!(!are_planar_buffers_disjoint(p0, unsafe { p0.add(255) }));
+    assert!(!are_planar_buffers_disjoint(unsafe { p0.add(255) }, p0));
+    assert!(are_planar_buffers_disjoint(p0, unsafe { p0.add(256) }));
+    assert!(are_planar_buffers_disjoint(unsafe { p0.add(256) }, p0));
 }

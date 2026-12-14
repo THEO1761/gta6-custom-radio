@@ -559,11 +559,11 @@ impl StationTableHook {
         let st0 = snap
             .stations
             .iter()
-            .find(|s| s.name_hash == SLOT0_KNOWN_HASH)
+            .find(|s| s.idx >= 22 && s.name_hash == SLOT0_KNOWN_HASH)
             .or_else(|| {
                 snap.stations
                     .iter()
-                    .find(|s| (s.idx >= 22 || snap.num_stations < 23) && s.hidden && !s.ondemand)
+                    .find(|s| s.idx >= 22 && s.hidden && !s.ondemand)
             })?;
 
         let st0_flags_addr = st0.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET)?;
@@ -592,7 +592,7 @@ impl StationTableHook {
 
         if target_slots >= 2 {
             let st1_opt = snap.stations.iter().find(|s| {
-                if s.idx == st0.idx || (snap.num_stations >= 24 && s.idx < 23) || !s.ondemand {
+                if s.idx == st0.idx || s.idx < 23 || !s.ondemand {
                     return false;
                 }
                 let Some(tracklist_addr) =
@@ -615,25 +615,23 @@ impl StationTableHook {
             if let Some(st1) = st1_opt {
                 let st1_flags_addr = st1.settings_ptr + SETTINGS_FLAGS_OFFSET;
                 let st1_order_addr = st1.settings_ptr + SETTINGS_WHEEL_ORDER_OFFSET;
-                if write_copy(st1_flags_addr, st1.flags & !ONDEMAND_FLAG_BIT)
-                    && write_copy(st1_order_addr, SLOT1_WHEEL_ORDER)
-                {
-                    added_visible += 1;
-                    slots.push(ActivatedSlot {
-                        custom_slot_idx: 1,
-                        station_index: st1.idx,
-                        station_ptr: st1.station_ptr,
-                        settings_ptr: st1.settings_ptr,
-                        name_hash: st1.name_hash,
-                        orig_flags: st1.flags,
-                        orig_wheel_order: st1.wheel_order,
-                    });
+                if write_copy(st1_flags_addr, st1.flags & !ONDEMAND_FLAG_BIT) {
+                    if write_copy(st1_order_addr, SLOT1_WHEEL_ORDER) {
+                        added_visible += 1;
+                        slots.push(ActivatedSlot {
+                            custom_slot_idx: 1,
+                            station_index: st1.idx,
+                            station_ptr: st1.station_ptr,
+                            settings_ptr: st1.settings_ptr,
+                            name_hash: st1.name_hash,
+                            orig_flags: st1.flags,
+                            orig_wheel_order: st1.wheel_order,
+                        });
+                    } else {
+                        let _ = write_copy(st1_flags_addr, st1.flags);
+                    }
                 }
             }
-        }
-
-        if added_visible > 0 && !write_copy(num_visible_addr, snap.num_visible + added_visible) {
-            return None;
         }
 
         let activated = ActivatedSlots {
@@ -641,6 +639,10 @@ impl StationTableHook {
             orig_num_visible: snap.num_visible,
             slots,
         };
+        if added_visible > 0 && !write_copy(num_visible_addr, snap.num_visible + added_visible) {
+            activated.restore();
+            return None;
+        }
         self.globals = Some(resolved.clone());
         self.custom_hashes = activated.slots.iter().map(|s| s.name_hash).collect();
         self.activated = Some(activated.clone());

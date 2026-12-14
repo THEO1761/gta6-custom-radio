@@ -602,3 +602,54 @@ fn test_activate_custom_slots_double_activation_poll_and_restore() {
         22
     );
 }
+
+#[test]
+fn test_activate_custom_slots_never_touches_stock_indices_below_22() {
+    use game_hooks::stations::ResolvedGlobals;
+
+    let mut image = vec![0u8; 0x2000];
+    let mgr_ptr_rva = 0x100usize;
+    let mut mgr_buf = vec![0u8; 0x1000];
+    let mut station_bufs = vec![vec![0u8; 0x400]; 10];
+    let mut settings_bufs = vec![vec![0u8; 64]; 10];
+
+    // Even if stations at idx < 22 carry hidden/ondemand bits or SLOT0 hash, idx < 22 must never unlock.
+    for i in 0..10usize {
+        let (flags, hash) = if i == 1 {
+            (0xAAAA_A006u32, 0x914C_61B6u32)
+        } else {
+            (0xAAAA_A012u32, 0x8F99_89F8u32)
+        };
+        settings_bufs[i][0x01..0x05].copy_from_slice(&flags.to_le_bytes());
+        settings_bufs[i][0x08..0x0C].copy_from_slice(&hash.to_le_bytes());
+        settings_bufs[i][0x3C..0x40].copy_from_slice(&1u32.to_le_bytes());
+        let set_ptr = settings_bufs[i].as_ptr() as usize;
+        station_bufs[i][0x360..0x368].copy_from_slice(&set_ptr.to_le_bytes());
+        let st_ptr = station_bufs[i].as_ptr() as usize;
+        mgr_buf[0x40 + i * 8..0x48 + i * 8].copy_from_slice(&st_ptr.to_le_bytes());
+    }
+    mgr_buf[0x840..0x844].copy_from_slice(&10i32.to_le_bytes());
+    mgr_buf[0x964..0x968].copy_from_slice(&8i32.to_le_bytes());
+    let mgr_ptr = mgr_buf.as_ptr() as usize;
+    image[mgr_ptr_rva..mgr_ptr_rva + 8].copy_from_slice(&mgr_ptr.to_le_bytes());
+
+    let resolved = ResolvedGlobals {
+        game_base: image.as_ptr() as usize,
+        image_size: image.len(),
+        radio_init_class_rva: 0,
+        radio_mgr_init_rva: 0,
+        radio_submix_init_rva: 0,
+        radio_stations_fmt_rva: 0,
+        radio_mgr_ptr_rva: mgr_ptr_rva as u32,
+        submix_reg_rva: 0,
+        mixer_device_ptr_rva: 0,
+        radio_m_fmt_rva: 0,
+    };
+
+    let mut hook = StationTableHook::new(Some(resolved.clone()));
+    assert!(hook.activate_custom_slots(&resolved, 2).is_none());
+    assert_eq!(
+        i32::from_le_bytes(mgr_buf[0x964..0x968].try_into().unwrap()),
+        8
+    );
+}
