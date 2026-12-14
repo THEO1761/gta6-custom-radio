@@ -19,8 +19,8 @@ use crate::logger::{log_line, set_log_level, LogLevel};
 const SLOT_COUNT: usize = 2;
 const MODULE_POLL_ATTEMPTS: usize = 30;
 const MODULE_POLL_DELAY: Duration = Duration::from_millis(500);
-const TABLE_POLL_ATTEMPTS: usize = 120;
 const TABLE_POLL_DELAY: Duration = Duration::from_secs(1);
+const TABLE_WAIT_LOG_INTERVAL_SECS: u64 = 60;
 const CONTROL_TICK_DELAY: Duration = Duration::from_millis(50);
 
 struct RuntimeController {
@@ -403,27 +403,30 @@ pub fn run_mod_runtime(config_path: PathBuf) {
         }
     };
 
-    let mut ready_pair = None;
-    for tick in 0..TABLE_POLL_ATTEMPTS {
-        if let (Some(snap), Some(submix)) = (
-            StationTableHook::snapshot_stations(&resolved),
-            StationTableHook::snapshot_submix_indices(&resolved),
-        ) {
-            if snap.num_stations > 0 && submix.slots.iter().any(|s| s.radio_s >= 0) {
-                ready_pair = Some((snap, submix));
-                break;
+    let mut elapsed_secs: u64 = 0;
+    let (snap, submix) = loop {
+        let snap_opt = StationTableHook::snapshot_stations(&resolved);
+        let submix_opt = StationTableHook::snapshot_submix_indices(&resolved);
+        let stations_ready = snap_opt.as_ref().is_some_and(|s| s.num_stations > 0);
+        let submix_ready = submix_opt
+            .as_ref()
+            .is_some_and(|s| s.slots.iter().any(|slot| slot.radio_s >= 0));
+        if let (Some(snap), Some(submix)) = (snap_opt, submix_opt) {
+            if stations_ready && submix_ready {
+                break (snap, submix);
             }
         }
-        if tick + 1 < TABLE_POLL_ATTEMPTS {
-            std::thread::sleep(TABLE_POLL_DELAY);
+        std::thread::sleep(TABLE_POLL_DELAY);
+        elapsed_secs = elapsed_secs.saturating_add(1);
+        if elapsed_secs.is_multiple_of(TABLE_WAIT_LOG_INTERVAL_SECS) {
+            log_line(
+                LogLevel::Info,
+                &format!(
+                    "still waiting for GTA VI radio tables (elapsed={}s, stations_ready={}, submix_ready={})",
+                    elapsed_secs, stations_ready, submix_ready
+                ),
+            );
         }
-    }
-    let Some((snap, submix)) = ready_pair else {
-        log_line(
-            LogLevel::Warn,
-            "timed out waiting for non-empty station table & submix registry (120s); passthrough",
-        );
-        return;
     };
 
     log_line(
