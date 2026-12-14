@@ -243,6 +243,21 @@ fn is_writable_protect(protect: u32) -> bool {
     )
 }
 
+fn is_executable_readable_protect(protect: u32) -> bool {
+    if protect == 0 || (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+        return false;
+    }
+    matches!(
+        protect & 0xFF,
+        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+fn is_executable_readable_page(addr: usize) -> bool {
+    virtual_query(addr)
+        .is_some_and(|mbi| mbi.State == MEM_COMMIT && is_executable_readable_protect(mbi.Protect))
+}
+
 fn virtual_query(addr: usize) -> Option<MEMORY_BASIC_INFORMATION> {
     if addr > USER_SPACE_LIMIT {
         return None;
@@ -554,6 +569,9 @@ fn try_inspect_candidate_module(
     if text.virtual_size == 0
         || (text.virtual_address as usize).checked_add(text.virtual_size as usize)?
             > meta.size_of_image
+        // Reject raw unmapped file-read buffers (`PAGE_READWRITE` / `PAGE_READONLY`) held by
+        // launchers such as Vodka/Larp before or alongside the real executable PE64 image.
+        || !is_executable_readable_page(text_start)
         || readable_spans(text_start, (text.virtual_size as usize).min(0x1000)).is_empty()
     {
         return None;

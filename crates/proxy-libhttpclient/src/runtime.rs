@@ -534,21 +534,44 @@ pub fn run_mod_runtime(config_path: PathBuf) {
     let (mut ctrl, [cons0, cons1]) = RuntimeController::new(&config_path);
     let mut watcher = ConfigWatcher::new(config_path);
 
-    let mut found_module = None;
+    let mut found_ready = None;
+    let mut last_passthrough_reason: Option<String> = None;
     for attempt in 0..MODULE_POLL_ATTEMPTS {
         if let Some(module) = find_game_module() {
-            found_module = Some(module);
-            break;
+            match StationTableHook::probe_module(&module) {
+                HookStatus::Active(resolved) => {
+                    found_ready = Some((module, resolved));
+                    break;
+                }
+                HookStatus::Passthrough(reason) => {
+                    if last_passthrough_reason.as_deref() != Some(reason.as_str()) {
+                        log_line(
+                            LogLevel::Warn,
+                            &format!(
+                                "transient game-hooks probe mismatch at base=0x{:016x} (attempt {}/{}): {reason}; retrying",
+                                module.base,
+                                attempt + 1,
+                                MODULE_POLL_ATTEMPTS
+                            ),
+                        );
+                        last_passthrough_reason = Some(reason);
+                    }
+                }
+            }
         }
         if attempt + 1 < MODULE_POLL_ATTEMPTS {
             std::thread::sleep(MODULE_POLL_DELAY);
         }
     }
-    let Some(module) = found_module else {
-        log_line(
-            LogLevel::Warn,
-            "game module not found after 30 polls (15s); exiting custom radio runtime",
-        );
+    let Some((module, resolved)) = found_ready else {
+        if let Some(reason) = last_passthrough_reason {
+            log_line(LogLevel::Warn, &format!("game-hooks passthrough: {reason}"));
+        } else {
+            log_line(
+                LogLevel::Warn,
+                "game module not found after 30 polls (15s); exiting custom radio runtime",
+            );
+        }
         return;
     };
     log_line(
@@ -560,28 +583,18 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             module.sections.len()
         ),
     );
-
-    let resolved = match StationTableHook::probe_module(&module) {
-        HookStatus::Active(resolved) => {
-            log_line(
-                LogLevel::Info,
-                &format!(
-                    "sigscan active: init=0x{:x} mgr_init=0x{:x} submix_init=0x{:x} mgr_ptr_rva=0x{:x} submix_reg_rva=0x{:x} mixer_ptr_rva=0x{:x}",
-                    resolved.radio_init_class_rva,
-                    resolved.radio_mgr_init_rva,
-                    resolved.radio_submix_init_rva,
-                    resolved.radio_mgr_ptr_rva,
-                    resolved.submix_reg_rva,
-                    resolved.mixer_device_ptr_rva
-                ),
-            );
-            resolved
-        }
-        HookStatus::Passthrough(reason) => {
-            log_line(LogLevel::Warn, &format!("game-hooks passthrough: {reason}"));
-            return;
-        }
-    };
+    log_line(
+        LogLevel::Info,
+        &format!(
+            "sigscan active: init=0x{:x} mgr_init=0x{:x} submix_init=0x{:x} mgr_ptr_rva=0x{:x} submix_reg_rva=0x{:x} mixer_ptr_rva=0x{:x}",
+            resolved.radio_init_class_rva,
+            resolved.radio_mgr_init_rva,
+            resolved.radio_submix_init_rva,
+            resolved.radio_mgr_ptr_rva,
+            resolved.submix_reg_rva,
+            resolved.mixer_device_ptr_rva
+        ),
+    );
 
     let mut elapsed_secs: u64 = 0;
     let (snap, submix) = loop {
