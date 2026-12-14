@@ -94,11 +94,13 @@ impl RuntimeController {
         force_refresh: bool,
         banner_tag: Option<&str>,
     ) {
+        let mut active_flags = [false; SLOT_COUNT];
         for slot in &activated.slots {
             let idx = slot.custom_slot_idx;
             if idx >= SLOT_COUNT {
                 continue;
             }
+            active_flags[idx] = true;
             let newly_bound = !self.bound_slots[idx];
             if newly_bound || force_refresh {
                 if let Some(hud) = &self.hud {
@@ -107,6 +109,15 @@ impl RuntimeController {
                 self.bound_slots[idx] = true;
                 self.push_slot_display(idx, banner_tag);
                 self.push_slot_cover(idx);
+            }
+        }
+        // Release HUD bindings for slots removed when the user deletes/disables stations.
+        for (idx, is_active) in active_flags.iter().enumerate() {
+            if !is_active && self.bound_slots[idx] {
+                if let Some(hud) = &self.hud {
+                    hud.bind_slot_hashes(idx, 0, None, None);
+                }
+                self.bound_slots[idx] = false;
             }
         }
     }
@@ -466,17 +477,16 @@ fn respawn_input_runner(
     );
 }
 
-fn maybe_expand_activated_slots(
+fn sync_activated_slots(
     hook: &mut StationTableHook,
     resolved: &ResolvedGlobals,
     activated: &mut ActivatedSlots,
     desired_slots: usize,
 ) -> bool {
-    let target = desired_slots.clamp(1, SLOT_COUNT);
-    if target <= activated.slots.len() {
+    let target = desired_slots.min(SLOT_COUNT);
+    if target == activated.slots.len() {
         return false;
     }
-    let mut expanded = false;
     if let Some(updated) = hook.activate_custom_slots(resolved, target) {
         for slot in &updated.slots {
             if !activated
@@ -484,7 +494,6 @@ fn maybe_expand_activated_slots(
                 .iter()
                 .any(|s| s.custom_slot_idx == slot.custom_slot_idx)
             {
-                expanded = true;
                 log_line(
                     LogLevel::Info,
                     &format!(
@@ -494,9 +503,25 @@ fn maybe_expand_activated_slots(
                 );
             }
         }
+        for old_slot in &activated.slots {
+            if !updated
+                .slots
+                .iter()
+                .any(|s| s.custom_slot_idx == old_slot.custom_slot_idx)
+            {
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "released removed custom slot={} station_idx={} hash=0x{:08x}",
+                        old_slot.custom_slot_idx, old_slot.station_index, old_slot.name_hash
+                    ),
+                );
+            }
+        }
         *activated = updated;
+        return true;
     }
-    expanded
+    false
 }
 
 /// Runs the complete custom radio mod pipeline on the background runtime thread.
@@ -587,7 +612,7 @@ pub fn run_mod_runtime(config_path: PathBuf) {
         ),
     );
 
-    let desired_slots = ctrl.enabled_station_count().clamp(1, SLOT_COUNT);
+    let desired_slots = ctrl.enabled_station_count().min(SLOT_COUNT);
     let mut hook = StationTableHook::new(Some(resolved.clone()));
     let Some(mut activated) = hook.activate_custom_slots(&resolved, desired_slots) else {
         log_line(
@@ -596,6 +621,16 @@ pub fn run_mod_runtime(config_path: PathBuf) {
         );
         return;
     };
+
+    if let Some(hidden) = &activated.unlocked_hidden {
+        log_line(
+            LogLevel::Info,
+            &format!(
+                "unlocked native hidden station idx={} hash=0x{:08x} (stock audio preserved)",
+                hidden.station_index, hidden.name_hash
+            ),
+        );
+    }
 
     for slot in &activated.slots {
         log_line(
@@ -738,7 +773,7 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             match reload_res {
                 Ok(new_cfg) => {
                     let controls_changed = ctrl.apply_reloaded_config(new_cfg);
-                    if maybe_expand_activated_slots(
+                    if sync_activated_slots(
                         &mut hook,
                         &resolved,
                         &mut activated,
@@ -768,7 +803,7 @@ pub fn run_mod_runtime(config_path: PathBuf) {
                 stock_skip.as_ref(),
             );
             if matches!(action, RadioAction::HotReload)
-                && maybe_expand_activated_slots(
+                && sync_activated_slots(
                     &mut hook,
                     &resolved,
                     &mut activated,
@@ -1120,13 +1155,14 @@ mode = "sequential"
         let mut data_img = vec![0u8; 0x200];
         let mgr_ptr_rva = 0x80usize;
         let mut mgr_buf = vec![0u8; 0x1000];
-        let mut station_bufs = vec![vec![0u8; 0x400]; 24];
-        let mut settings_bufs = vec![vec![0u8; 64]; 24];
-        for i in 0..24usize {
+        let mut station_bufs = vec![vec![0u8; 0x400]; 25];
+        let mut settings_bufs = vec![vec![0u8; 64]; 25];
+        for i in 0..25usize {
             let (flags, hash, order, tracks) = match i {
                 0 => (0x0000_0002u32, 0x2222_3333u32, 100u32, 1u32),
-                22 => (0x0000_0006u32, 0x914C_61B6u32, 17_000u32, 0u32),
+                22 => (0x0000_0006u32, 0x914C_61B6u32, 17_000u32, 1u32),
                 23 => (0x0000_0012u32, 0x8F99_89F8u32, 22_000u32, 1u32),
+                24 => (0x0000_0012u32, 0x5A9B_F03Cu32, 23_000u32, 1u32),
                 _ => (0x0000_0002u32, 0x1000_0000 + i as u32, i as u32 * 100, 1u32),
             };
             settings_bufs[i][0x01..0x05].copy_from_slice(&flags.to_le_bytes());
@@ -1138,7 +1174,7 @@ mode = "sequential"
             let st_ptr = station_bufs[i].as_ptr() as usize;
             mgr_buf[0x40 + i * 8..0x48 + i * 8].copy_from_slice(&st_ptr.to_le_bytes());
         }
-        mgr_buf[0x840..0x844].copy_from_slice(&24i32.to_le_bytes());
+        mgr_buf[0x840..0x844].copy_from_slice(&25i32.to_le_bytes());
         mgr_buf[0x964..0x968].copy_from_slice(&22i32.to_le_bytes());
         let mgr_ptr = mgr_buf.as_ptr() as usize;
         data_img[mgr_ptr_rva..mgr_ptr_rva + 8].copy_from_slice(&mgr_ptr.to_le_bytes());

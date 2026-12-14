@@ -503,21 +503,32 @@ fn test_activate_custom_slots_double_activation_poll_and_restore() {
     let mut hook = StationTableHook::new(Some(resolved.clone()));
     let activated = hook
         .activate_custom_slots(&resolved, 2)
-        .expect("expected 2 slots activated");
+        .expect("expected 2 custom slots activated alongside unlocked hidden station");
     assert_eq!(activated.orig_num_visible, 22);
     assert_eq!(activated.slots.len(), 2);
 
+    // Hidden station idx=22 is unlocked cleanly WITHOUT being hijacked as a custom slot.
+    let unlocked_hidden = activated
+        .unlocked_hidden
+        .as_ref()
+        .expect("expected hidden station idx=22 unlocked");
+    assert_eq!(unlocked_hidden.station_index, 22);
+    assert_eq!(unlocked_hidden.name_hash, 0x914C_61B6);
+    assert_eq!(unlocked_hidden.orig_flags, 0xAAAA_A006);
+    assert_eq!(hook.is_custom_station_hash(0x914C_61B6), None);
+
+    // Custom slots 0 & 1 use independent on-demand slots idx=24 and idx=25 (idx=23 skipped for 0 tracklists).
     assert_eq!(activated.slots[0].custom_slot_idx, 0);
-    assert_eq!(activated.slots[0].station_index, 22);
-    assert_eq!(activated.slots[0].name_hash, 0x914C_61B6);
-    assert_eq!(activated.slots[0].orig_flags, 0xAAAA_A006);
-    assert_eq!(activated.slots[0].orig_wheel_order, 17_000);
+    assert_eq!(activated.slots[0].station_index, 24);
+    assert_eq!(activated.slots[0].name_hash, 0x8F99_89F8);
+    assert_eq!(activated.slots[0].orig_flags, 0xAAAA_A012);
+    assert_eq!(activated.slots[0].orig_wheel_order, 22_000);
 
     assert_eq!(activated.slots[1].custom_slot_idx, 1);
-    assert_eq!(activated.slots[1].station_index, 24);
-    assert_eq!(activated.slots[1].name_hash, 0x8F99_89F8);
+    assert_eq!(activated.slots[1].station_index, 25);
+    assert_eq!(activated.slots[1].name_hash, 0x9999_0000);
     assert_eq!(activated.slots[1].orig_flags, 0xAAAA_A012);
-    assert_eq!(activated.slots[1].orig_wheel_order, 22_000);
+    assert_eq!(activated.slots[1].orig_wheel_order, 23_000);
 
     // Check RAM modifications
     assert_eq!(
@@ -533,8 +544,17 @@ fn test_activate_custom_slots_double_activation_poll_and_restore() {
         24_000
     );
     assert_eq!(
+        u32::from_le_bytes(settings_bufs[25][0x01..0x05].try_into().unwrap()),
+        0xAAAA_A002
+    );
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[25][0x0C..0x10].try_into().unwrap()),
+        25_000
+    );
+    // 22 stock + 1 unlocked hidden + 2 custom = 25 visible stations.
+    assert_eq!(
         i32::from_le_bytes(mgr_buf[0x964..0x968].try_into().unwrap()),
-        24
+        25
     );
     // Stock stations 0..=21 untouched!
     assert_eq!(
@@ -542,8 +562,8 @@ fn test_activate_custom_slots_double_activation_poll_and_restore() {
         0xAAAA_A002
     );
 
-    assert_eq!(hook.is_custom_station_hash(0x914C_61B6), Some(0));
-    assert_eq!(hook.is_custom_station_hash(0x8F99_89F8), Some(1));
+    assert_eq!(hook.is_custom_station_hash(0x8F99_89F8), Some(0));
+    assert_eq!(hook.is_custom_station_hash(0x9999_0000), Some(1));
     assert_eq!(hook.is_custom_station_hash(0x1000_0000), None);
 
     // Double-activation must not over-increment num_visible!
@@ -553,17 +573,20 @@ fn test_activate_custom_slots_double_activation_poll_and_restore() {
     assert_eq!(again.slots.len(), 2);
     assert_eq!(
         i32::from_le_bytes(mgr_buf[0x964..0x968].try_into().unwrap()),
-        24
+        25
     );
 
     // Poll hardware slots at mgr + 0x980 + hw_slot * 0x10
     let st22_ptr = station_bufs[22].as_ptr() as usize;
     let st24_ptr = station_bufs[24].as_ptr() as usize;
+    let st25_ptr = station_bufs[25].as_ptr() as usize;
     let st0_ptr = station_bufs[0].as_ptr() as usize;
+    mgr_buf[0x980 + 2 * 0x10..0x980 + 2 * 0x10 + 8].copy_from_slice(&st22_ptr.to_le_bytes());
     mgr_buf[0x980 + 3 * 0x10..0x980 + 3 * 0x10 + 8].copy_from_slice(&st0_ptr.to_le_bytes());
-    mgr_buf[0x980 + 5 * 0x10..0x980 + 5 * 0x10 + 8].copy_from_slice(&st24_ptr.to_le_bytes());
-    mgr_buf[0x980 + 6 * 0x10..0x980 + 6 * 0x10 + 8].copy_from_slice(&st22_ptr.to_le_bytes());
+    mgr_buf[0x980 + 5 * 0x10..0x980 + 5 * 0x10 + 8].copy_from_slice(&st25_ptr.to_le_bytes());
+    mgr_buf[0x980 + 6 * 0x10..0x980 + 6 * 0x10 + 8].copy_from_slice(&st24_ptr.to_le_bytes());
 
+    // Unlocked hidden station idx=22 maps to None (stock passthrough!), while idx=24 -> Some(0) and idx=25 -> Some(1).
     let mapping = hook.poll_active_hardware_slots(mgr_ptr, &activated);
     assert_eq!(
         mapping,
@@ -596,6 +619,14 @@ fn test_activate_custom_slots_double_activation_poll_and_restore() {
     assert_eq!(
         u32::from_le_bytes(settings_bufs[24][0x0C..0x10].try_into().unwrap()),
         22_000
+    );
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[25][0x01..0x05].try_into().unwrap()),
+        0xAAAA_A012
+    );
+    assert_eq!(
+        u32::from_le_bytes(settings_bufs[25][0x0C..0x10].try_into().unwrap()),
+        23_000
     );
     assert_eq!(
         i32::from_le_bytes(mgr_buf[0x964..0x968].try_into().unwrap()),

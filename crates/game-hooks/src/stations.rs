@@ -135,7 +135,16 @@ pub struct SubmixSnapshot {
     pub slots: [SubmixSlot; SUBMIX_SLOT_COUNT],
 }
 
-/// Volatile RAM state captured when unlocking one hidden/ondemand native radio slot.
+/// Volatile RAM state captured when unlocking the native hidden station (`idx=22`) without hijacking it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlockedHiddenStation {
+    pub station_index: usize,
+    pub settings_ptr: usize,
+    pub name_hash: u32,
+    pub orig_flags: u32,
+}
+
+/// Volatile RAM state captured when unlocking one on-demand native radio slot for custom audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivatedSlot {
     pub custom_slot_idx: usize,
@@ -152,14 +161,20 @@ pub struct ActivatedSlot {
 pub struct ActivatedSlots {
     pub mgr_ptr: usize,
     pub orig_num_visible: i32,
+    pub unlocked_hidden: Option<UnlockedHiddenStation>,
     pub slots: Vec<ActivatedSlot>,
 }
 
 impl ActivatedSlots {
     /// Restores modified station flags, wheel orders, and `num_visible` in volatile RAM.
     pub fn restore(&self) {
-        if self.slots.is_empty() || self.mgr_ptr == 0 {
+        if (self.slots.is_empty() && self.unlocked_hidden.is_none()) || self.mgr_ptr == 0 {
             return;
+        }
+        if let Some(hidden) = &self.unlocked_hidden {
+            if let Some(flags_addr) = hidden.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET) {
+                let _ = write_copy(flags_addr, hidden.orig_flags);
+            }
         }
         for slot in &self.slots {
             if let Some(flags_addr) = slot.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET) {
@@ -531,14 +546,14 @@ impl StationTableHook {
         out
     }
 
-    /// Unlocks `1..=2` hidden/ondemand station slots in volatile RAM while preserving all stock
-    /// public stations (`idx = 0..=21`) and preventing double-activation.
+    /// Unlocks the native hidden station (`idx=22`, untouched) plus `0..=2` independent on-demand
+    /// station slots (`idx >= 23`) in volatile RAM while preserving all stock public stations (`idx = 0..=21`).
     pub fn activate_custom_slots(
         &mut self,
         resolved: &ResolvedGlobals,
         desired_slots: usize,
     ) -> Option<ActivatedSlots> {
-        let target_slots = desired_slots.clamp(1, 2);
+        let target_slots = desired_slots.min(2);
         let mut snap = Self::snapshot_stations(resolved)?;
 
         if let Some(existing) = self.activated.take() {
@@ -556,7 +571,13 @@ impl StationTableHook {
             return None;
         }
 
-        let st0 = snap
+        let mut slots = Vec::with_capacity(target_slots);
+        let mut added_visible = 0i32;
+
+        // 1. Purely unlock the native hidden station (`idx=22`) without hijacking its audio
+        // so players can enjoy it untouched alongside all 22 stock public stations.
+        let mut unlocked_hidden = None;
+        if let Some(hidden_st) = snap
             .stations
             .iter()
             .find(|s| s.idx >= 22 && s.name_hash == SLOT0_KNOWN_HASH)
@@ -564,72 +585,67 @@ impl StationTableHook {
                 snap.stations
                     .iter()
                     .find(|s| s.idx >= 22 && s.hidden && !s.ondemand)
-            })?;
-
-        let st0_flags_addr = st0.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET)?;
-        if !is_writable_range(st0_flags_addr, size_of::<u32>()) {
-            return None;
-        }
-
-        let mut slots = Vec::with_capacity(target_slots);
-        let mut added_visible = 0i32;
-
-        if (st0.flags & HIDDEN_FLAG_BIT) != 0 {
-            if !write_copy(st0_flags_addr, st0.flags & !HIDDEN_FLAG_BIT) {
-                return None;
-            }
-            added_visible += 1;
-        }
-        slots.push(ActivatedSlot {
-            custom_slot_idx: 0,
-            station_index: st0.idx,
-            station_ptr: st0.station_ptr,
-            settings_ptr: st0.settings_ptr,
-            name_hash: st0.name_hash,
-            orig_flags: st0.flags,
-            orig_wheel_order: st0.wheel_order,
-        });
-
-        if target_slots >= 2 {
-            let st1_opt = snap.stations.iter().find(|s| {
-                if s.idx == st0.idx || s.idx < 23 || !s.ondemand {
-                    return false;
-                }
-                let Some(tracklist_addr) =
-                    s.settings_ptr.checked_add(SETTINGS_TRACKLIST_COUNT_OFFSET)
-                else {
-                    return false;
-                };
-                let Some(flags_addr) = s.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET) else {
-                    return false;
-                };
-                let Some(order_addr) = s.settings_ptr.checked_add(SETTINGS_WHEEL_ORDER_OFFSET)
-                else {
-                    return false;
-                };
-                read_copy::<u32>(tracklist_addr).is_some_and(|count| count >= 1)
+            })
+        {
+            if let Some(flags_addr) = hidden_st.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET) {
+                if (hidden_st.flags & HIDDEN_FLAG_BIT) != 0
                     && is_writable_range(flags_addr, size_of::<u32>())
-                    && is_writable_range(order_addr, size_of::<u32>())
-            });
+                    && write_copy(flags_addr, hidden_st.flags & !HIDDEN_FLAG_BIT)
+                {
+                    added_visible += 1;
+                    unlocked_hidden = Some(UnlockedHiddenStation {
+                        station_index: hidden_st.idx,
+                        settings_ptr: hidden_st.settings_ptr,
+                        name_hash: hidden_st.name_hash,
+                        orig_flags: hidden_st.flags,
+                    });
+                }
+            }
+        }
 
-            if let Some(st1) = st1_opt {
-                let st1_flags_addr = st1.settings_ptr + SETTINGS_FLAGS_OFFSET;
-                let st1_order_addr = st1.settings_ptr + SETTINGS_WHEEL_ORDER_OFFSET;
-                if write_copy(st1_flags_addr, st1.flags & !ONDEMAND_FLAG_BIT) {
-                    if write_copy(st1_order_addr, SLOT1_WHEEL_ORDER) {
-                        added_visible += 1;
-                        slots.push(ActivatedSlot {
-                            custom_slot_idx: 1,
-                            station_index: st1.idx,
-                            station_ptr: st1.station_ptr,
-                            settings_ptr: st1.settings_ptr,
-                            name_hash: st1.name_hash,
-                            orig_flags: st1.flags,
-                            orig_wheel_order: st1.wheel_order,
-                        });
-                    } else {
-                        let _ = write_copy(st1_flags_addr, st1.flags);
-                    }
+        // 2. Host custom radio slots strictly on independent on-demand slots (`idx >= 23`)
+        // so neither the 22 public stock stations nor the unlocked hidden station (`idx=22`) are affected.
+        let hidden_idx = unlocked_hidden.as_ref().map(|h| h.station_index);
+        for st in snap.stations.iter() {
+            if slots.len() >= target_slots {
+                break;
+            }
+            if st.idx < 23 || Some(st.idx) == hidden_idx || !st.ondemand {
+                continue;
+            }
+            let Some(tracklist_addr) = st.settings_ptr.checked_add(SETTINGS_TRACKLIST_COUNT_OFFSET)
+            else {
+                continue;
+            };
+            let Some(flags_addr) = st.settings_ptr.checked_add(SETTINGS_FLAGS_OFFSET) else {
+                continue;
+            };
+            let Some(order_addr) = st.settings_ptr.checked_add(SETTINGS_WHEEL_ORDER_OFFSET) else {
+                continue;
+            };
+            if !read_copy::<u32>(tracklist_addr).is_some_and(|count| count >= 1)
+                || !is_writable_range(flags_addr, size_of::<u32>())
+                || !is_writable_range(order_addr, size_of::<u32>())
+            {
+                continue;
+            }
+
+            let custom_slot_idx = slots.len();
+            let wheel_order = SLOT1_WHEEL_ORDER + (custom_slot_idx as u32) * 1_000;
+            if write_copy(flags_addr, st.flags & !ONDEMAND_FLAG_BIT) {
+                if write_copy(order_addr, wheel_order) {
+                    added_visible += 1;
+                    slots.push(ActivatedSlot {
+                        custom_slot_idx,
+                        station_index: st.idx,
+                        station_ptr: st.station_ptr,
+                        settings_ptr: st.settings_ptr,
+                        name_hash: st.name_hash,
+                        orig_flags: st.flags,
+                        orig_wheel_order: st.wheel_order,
+                    });
+                } else {
+                    let _ = write_copy(flags_addr, st.flags);
                 }
             }
         }
@@ -637,8 +653,13 @@ impl StationTableHook {
         let activated = ActivatedSlots {
             mgr_ptr: snap.mgr_ptr,
             orig_num_visible: snap.num_visible,
+            unlocked_hidden,
             slots,
         };
+        if target_slots > 0 && activated.slots.is_empty() {
+            activated.restore();
+            return None;
+        }
         if added_visible > 0 && !write_copy(num_visible_addr, snap.num_visible + added_visible) {
             activated.restore();
             return None;

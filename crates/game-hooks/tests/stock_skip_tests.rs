@@ -327,13 +327,14 @@ fn test_custom_slot_returns_unhandled_for_stock_skip() {
     let mut image = vec![0u8; 0x2000];
     let mgr_ptr_rva = 0x100usize;
     let mut mgr_buf = vec![0u8; 0x1000];
-    let mut station_bufs = vec![vec![0u8; 0x400]; 24];
-    let mut settings_bufs = vec![vec![0u8; 64]; 24];
+    let mut station_bufs = vec![vec![0u8; 0x400]; 25];
+    let mut settings_bufs = vec![vec![0u8; 64]; 25];
 
-    for i in 0..24usize {
+    for i in 0..25usize {
         let (flags, hash, wheel_order, tracklists) = match i {
-            22 => (0x0000_0006u32, 0x914C_61B6u32, 17_000u32, 0u32),
+            22 => (0x0000_0006u32, 0x914C_61B6u32, 17_000u32, 1u32),
             23 => (0x0000_0012u32, 0x8F99_89F8u32, 22_000u32, 1u32),
+            24 => (0x0000_0012u32, 0x5A9B_F03Cu32, 23_000u32, 1u32),
             _ => (0x0000_0002u32, 0x1000_0000 + i as u32, i as u32 * 100, 1u32),
         };
         settings_bufs[i][0x01..0x05].copy_from_slice(&flags.to_le_bytes());
@@ -345,7 +346,7 @@ fn test_custom_slot_returns_unhandled_for_stock_skip() {
         let st_ptr = station_bufs[i].as_ptr() as usize;
         mgr_buf[0x40 + i * 8..0x48 + i * 8].copy_from_slice(&st_ptr.to_le_bytes());
     }
-    mgr_buf[0x840..0x844].copy_from_slice(&24i32.to_le_bytes());
+    mgr_buf[0x840..0x844].copy_from_slice(&25i32.to_le_bytes());
     mgr_buf[0x964..0x968].copy_from_slice(&22i32.to_le_bytes());
     let mgr_ptr = mgr_buf.as_ptr() as usize;
     image[mgr_ptr_rva..mgr_ptr_rva + 8].copy_from_slice(&mgr_ptr.to_le_bytes());
@@ -370,18 +371,23 @@ fn test_custom_slot_returns_unhandled_for_stock_skip() {
     assert_eq!(activated.slots.len(), 2);
 
     let ctrl = mock_controller();
-    let kind0 = ctrl.classify_station(0x914C_61B6, &station_hook);
-    let kind1 = ctrl.classify_station(0x8F99_89F8, &station_hook);
+    // Unlocked hidden station idx=22 remains a stock Music station (not hijacked).
+    assert_eq!(
+        ctrl.classify_station(0x914C_61B6, &station_hook),
+        StockStationKind::Music
+    );
+    let kind0 = ctrl.classify_station(0x8F99_89F8, &station_hook);
+    let kind1 = ctrl.classify_station(0x5A9B_F03C, &station_hook);
     assert_eq!(kind0, StockStationKind::Custom(0));
     assert_eq!(kind1, StockStationKind::Custom(1));
 
-    let st22_ptr = station_bufs[22].as_ptr() as usize;
+    let st23_ptr = station_bufs[23].as_ptr() as usize;
     assert_eq!(
-        ctrl.handle_action(kind0, RadioAction::NextTrack, Some(st22_ptr)),
+        ctrl.handle_action(kind0, RadioAction::NextTrack, Some(st23_ptr)),
         SkipOutcome::Unhandled
     );
     assert_eq!(
-        ctrl.handle_action(kind1, RadioAction::PrevTrack, Some(st22_ptr)),
+        ctrl.handle_action(kind1, RadioAction::PrevTrack, Some(st23_ptr)),
         SkipOutcome::Unhandled
     );
     assert_eq!(ADD_CALLS.load(Ordering::SeqCst), 0);
