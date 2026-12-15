@@ -82,9 +82,9 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **`crates/proxy-libhttpclient`** | `cdylib` + `rlib` | Dual-mode entry (`libHttpClient.GDK.dll` 129-export forwarder & `gta6_custom_radio.dll` plugin), config path resolution, structured logger (`CustomRadio\custom_radio.log`), end-to-end runtime controller | 12 tests (`9` unit + `3` PE export tests) |
 | **`crates/radio-core`** | `rlib` | TOML config + 1s `ConfigWatcher`, `StationState` & `BankManager` (`K=2` slot banks), `symphonia` + `opus-decoder` + `HermiteResampler` + `rtrb` audio pipeline, `lofty` metadata, `256×256` RGBA cover processor | 27 tests (`1` unit + `9` audio + `9` config + `1` cover + `7` playlist) |
-| **`crates/input-mapper`** | `rlib` + `input_tester` | Gamepad (`XInput`/`GameInput`) & keyboard/media-key polling, longest-chord-first matching, `150 ms` debounce, window-focus gating, `LB+Dpad*` suppression signaling | 8 integration tests |
+| **`crates/input-mapper`** | `rlib` + `input_tester` | Gamepad (`XInput`/`GameInput`) & keyboard/media-key polling, live press-to-bind capture helpers, longest-chord-first matching, `150 ms` debounce, window-focus gating, `LB+Dpad*` suppression signaling | 9 integration tests |
 | **`crates/game-hooks`** | `rlib` | `VirtualQuery`-safe PE64 `.text` signature scanner, dynamic custom slot activation, lock-free `audMixerSubmix` PCM injection, native HUD text + `$font7` typography + Scaleform TTDB cover bridge, stock 20-station track skip | 33 tests (`5` audio + `14` HUD/TTDB + `7` sigscan + `7` stock skip) |
-| **`crates/radio-manager`** | `rlib` + GUI bin | All-in-one `egui`/`eframe` desktop utility (`gta6-radio-manager.exe`) with portable prefs, FIPS 180-4 SHA-256 install/uninstall, CJK fonts, track scanner, cover preview, and shortcut editor | 17 tests (`3` lib + `6` bin + `8` install/uninstall/prefs) |
+| **`crates/radio-manager`** | `rlib` + GUI bin | All-in-one `egui`/`eframe` desktop utility (`gta6-radio-manager.exe`) with auto directory scanner, portable prefs, FIPS 180-4 SHA-256 install/uninstall, CJK fonts, track scanner, cover preview, and real-time press-to-bind shortcut capture | 19 tests (`3` lib + `7` bin + `9` install/uninstall/scan) |
 
 ---
 

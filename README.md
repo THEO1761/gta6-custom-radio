@@ -16,7 +16,7 @@ Stream your own local music stations directly through GTA VI's native vehicle/on
 ## Features
 
 - **All-in-One Desktop App (`gta6-radio-manager.exe`)**:
-  - Visual **Vice Studio Dark** desktop utility for one-click **Install / Update / Safe Uninstall**, directory picking (remembers your path in `%APPDATA%\GTA6CustomRadio\`), playlist & cover art editing, live track tag search, and shortcut remapping—no scripts or manual TOML editing required.
+  - Visual **Vice Studio Dark** desktop utility for one-click **Install / Update / Safe Uninstall**, automatic drive scanning & folder browsing (zero manual path typing, remembers your folder in `%APPDATA%\GTA6CustomRadio\`), playlist & cover art editing, live track tag search, and **real-time press-to-bind gamepad & keyboard shortcut capture**—no scripts or manual TOML editing required.
 - **Dual-Mode Deployment (Zero-Edit Mods or Universal Proxy)**:
   - **Launcher Mods Mode (Recommended)** (`gta6_custom_radio.dll`): Drops straight into any launcher's `mods\` folder (such as Vodka / Larp) with **zero edits to the game root directory**.
   - **Game Root Proxy Mode** (`libHttpClient.GDK.dll`): Transparent **129-export** proxy DLL compatible with third-party launchers and standalone launches. Automatically creates a single-shot `libHttpClient.GDK.orig.dll` backup with **FIPS 180-4 SHA-256 verification** on install and byte-for-byte restore on uninstall.
@@ -58,13 +58,13 @@ On first launch, the manager opens directly to the **安装与卸载 (Install & 
 1. **Choose an Installation Mode**:
    - **Mode A — Launcher `mods/` Folder (Recommended)**: Zero edits to your game root directory. Works with launchers that auto-load native `.dll` plugins from a `mods\` folder.
    - **Mode B — Game Root Proxy (`libHttpClient.GDK.dll`)**: Works with any launcher or standalone launch. Validates `game_scarlett_master.exe` + stock `libHttpClient.GDK.dll`, creates a **single-shot backup** `libHttpClient.GDK.orig.dll` (never overwritten on updates), and records its SHA-256 in `CustomRadio\install_receipt.toml`.
-2. **Pick Your Target Directory**: Click **选择目录... (Browse...)** and select your launcher's `mods` folder (Mode A) or your GTA VI game root directory (Mode B). Your choice is saved automatically in `%APPDATA%\GTA6CustomRadio\manager_prefs.toml`.
+2. **Select Your Target Directory (No Manual Typing)**: The manager automatically scans local drives for launcher `mods` folders and GTA VI game roots so you can pick a detected candidate in one click, or click **选择目录... (Browse...)** to select any folder via the native Windows dialog. Your choice is saved automatically in `%APPDATA%\GTA6CustomRadio\manager_prefs.toml`.
 3. **Click `一键安装 / 更新 Mod` (Install / Update Mod)**: Close the game first, then click the gold button. This deploys the DLL, initializes `custom_radio.toml` only if absent (never overwriting existing playlists), and records the SHA-256 installation receipt.
 
 ### 3. Configure Stations, Covers & Shortcuts
 
 - Switch to **电台频道 (Stations)** to add stations, select local music folders, set custom cover images (`.png` / `.jpg` / `.bmp` / `.webp`), search scanned track tags, and adjust per-station playback mode and volume.
-- Switch to **快捷键与设置 (Controls & Settings)** to customize master volume, log level, global media keys, and gamepad/keyboard shortcuts.
+- Switch to **快捷键与设置 (Controls & Settings)** to customize master volume, log level, global media keys, and live press-to-bind gamepad chords or keyboard/media shortcuts (click any pill and press the real controller/keyboard combo to record).
 - Click the green **`保存并热重载` (Save & Hot-Reload)** button in the top-right corner. If GTA VI is already running, changes apply automatically within ~1 second!
 
 ### 4. Safe One-Click Uninstall
@@ -141,7 +141,7 @@ Full remapping reference, token aliases, and `LB+Dpad*` notes: [`docs/controls.m
 **Prerequisites**: Windows 10/11 x64, [Rust stable](https://rustup.rs/) (`x86_64-pc-windows-msvc`), and Visual Studio Build Tools (MSVC linker & Windows SDK).
 
 ```powershell
-# 1. Verify formatting, lints, and full offline test suite (97 tests)
+# 1. Verify formatting, lints, and full offline test suite (100 tests)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -156,7 +156,7 @@ cargo build --release --workspace
 
 Release outputs:
 - `target\release\proxy_libhttpclient.dll` — `3,133,952` bytes (`2.99 MB`, renameable to `gta6_custom_radio.dll` or `libHttpClient.GDK.dll`)
-- `target\release\gta6-radio-manager.exe` — `4,144,128` bytes (`3.95 MB`, all-in-one GUI installer, uninstaller & station manager)
+- `target\release\gta6-radio-manager.exe` — `4,144,640` bytes (`3.95 MB`, all-in-one GUI installer, uninstaller & station manager)
 
 ---
 

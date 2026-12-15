@@ -16,7 +16,7 @@
 ## 核心特性
 
 - **一体化图形客户端（`gta6-radio-manager.exe`）**：
-  - 全新 **Vice Studio 暗黑界面**，集 **一键安装 / 更新 / 安全卸载**、安装目录选择与自动记忆（存储于 `%APPDATA%\GTA6CustomRadio\`）、歌单与封面管理、曲目标签实时搜索、快捷键可视化配置于一体，无需任何命令行脚本或手改配置文件。
+  - 全新 **Vice Studio 暗黑界面**，集 **一键安装 / 更新 / 安全卸载**、自动扫描目录与原生选目录（免手输路径，自动记忆于 `%APPDATA%\GTA6CustomRadio\`）、歌单与封面管理、曲目标签实时搜索，以及 **手柄与键盘实时按键检测录入**于一体，无需任何命令行脚本或手改配置文件。
 - **双模式部署（零改游戏目录插件 / 通用代理 DLL）**：
   - **启动器 Mods 模式（推荐）**（`gta6_custom_radio.dll`）：直接部署到启动器的 `mods\` 目录（如 Vodka / Larp 等），**完全不修改游戏根目录**。
   - **游戏根目录代理模式**（`libHttpClient.GDK.dll`）：透明转发全部 **129 个命名导出函数**，兼容主流启动器及直连启动；首次安装自动单次备份原版为 `libHttpClient.GDK.orig.dll` 并记录 **FIPS 180-4 SHA-256 凭证**，卸载时逐字节校验还原。
@@ -58,13 +58,13 @@
 1. **选择安装模式**：
    - **方式 A：启动器 `mods` 文件夹（推荐）**：直接写入 `gta6_custom_radio.dll`，完全不修改游戏根目录，适合支持自动加载 `mods\` 插件的启动器。
    - **方式 B：游戏根目录代理模式（`libHttpClient.GDK.dll`）**：通用兼容各类启动器与直连启动。自动校验 `game_scarlett_master.exe` 与原版 `libHttpClient.GDK.dll`，首次安装自动创建**单次备份** `libHttpClient.GDK.orig.dll`（后续升级绝不覆盖），并在 `CustomRadio\install_receipt.toml` 记录 SHA-256 凭证。
-2. **选择安装目录**：点击 **选择目录...**，选中你的启动器 `mods` 目录（方式 A）或 GTA VI 游戏根目录（方式 B）。软件会自动记住你的目录于 `%APPDATA%\GTA6CustomRadio\manager_prefs.toml`。
+2. **定位安装目录（免手输路径）**：启动时自动扫描本机磁盘中的启动器 `mods` 目录与 GTA VI 游戏根目录并列出一键候选，也可随时点击 **选择目录...** 或 **自动扫描** 定位。所选目录会自动记住于 `%APPDATA%\GTA6CustomRadio\manager_prefs.toml`。
 3. **点击 `一键安装 / 更新 Mod`**：请先关闭游戏，然后点击金色按钮完成部署。若目录内尚无 `custom_radio.toml` 将自动初始化（已有配置与歌单绝不会被覆盖）。
 
 ### 3. 配置电台、封面与快捷键
 
 - 切至 **电台频道**：增删/排序电台，选择本地音乐文件夹与自定义封面图片（`.png` / `.jpg` / `.bmp` / `.webp`），实时搜索曲目标签，调整单台播放模式与音量。
-- 切至 **快捷键与设置**：调整主音量、日志等级、全局媒体键开关，以及可视化编辑全部手柄组合键与键盘快捷键。
+- 切至 **快捷键与设置**：调整主音量、日志等级、全局媒体键开关，并支持点击任意快捷键胶囊后直接按下你的真实手柄组合键或键盘/媒体键进行**实时检测录入**。
 - 点击右上角绿色按钮 **`保存并热重载`**：若游戏正在运行，约 1 秒内自动生效，无需重启游戏。
 
 ### 4. 一键安全卸载
@@ -141,7 +141,7 @@ enabled = true
 **环境要求**：Windows 10/11 x64、[Rust stable](https://rustup.rs/)（`x86_64-pc-windows-msvc`）以及 Visual Studio Build Tools（MSVC 链接器与 Windows SDK）。
 
 ```powershell
-# 1. 检查格式、静态 Lint 与离线测试套件（共 97 项测试）
+# 1. 检查格式、静态 Lint 与离线测试套件（共 100 项测试）
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -156,7 +156,7 @@ cargo build --release --workspace
 
 编译产物：
 - `target\release\proxy_libhttpclient.dll` — `3,133,952` 字节（`2.99 MB`，可重命名为 `gta6_custom_radio.dll` 或 `libHttpClient.GDK.dll`）
-- `target\release\gta6-radio-manager.exe` — `4,144,128` 字节（`3.95 MB`，一体化安装/卸载与电台桌面客户端）
+- `target\release\gta6-radio-manager.exe` — `4,144,640` 字节（`3.95 MB`，一体化安装/卸载与电台桌面客户端）
 
 ---
 

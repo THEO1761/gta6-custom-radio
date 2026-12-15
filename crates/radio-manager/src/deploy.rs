@@ -67,6 +67,15 @@ pub struct UninstallReport {
     pub removed_config_and_data: bool,
 }
 
+/// A candidate GTA VI game root or launcher `mods` folder discovered by generic local scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedTarget {
+    pub path: PathBuf,
+    pub mode: DeployMode,
+    pub label: String,
+    pub has_existing_mod: bool,
+}
+
 /// Live inspection snapshot of a target directory for UI status indicators.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetInstallStatus {
@@ -178,6 +187,203 @@ pub fn detect_initial_target_dir_with(
     }
 
     None
+}
+
+/// Scans local fixed drives and user Desktop/Downloads (bounded depth & visit cap) for
+/// GTA VI game roots (`game_scarlett_master.exe`) and launcher `mods` folders.
+/// Contains zero machine-specific or hardcoded user paths.
+pub fn scan_candidate_target_dirs() -> Vec<DetectedTarget> {
+    let mut roots = Vec::new();
+    for letter in b'C'..=b'Z' {
+        let drive = PathBuf::from(format!("{}:\\", letter as char));
+        if drive.is_dir() {
+            roots.push(drive);
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let base = PathBuf::from(profile);
+        for sub in ["Desktop", "Downloads"] {
+            let p = base.join(sub);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+    }
+    scan_candidate_target_dirs_in(&roots)
+}
+
+/// Testable core for [`scan_candidate_target_dirs`].
+pub fn scan_candidate_target_dirs_in(roots: &[PathBuf]) -> Vec<DetectedTarget> {
+    use std::collections::{HashSet, VecDeque};
+
+    const MAX_DEPTH: usize = 4;
+    const MAX_DIRS_VISITED: usize = 2_500;
+
+    let mut queue: VecDeque<(PathBuf, usize)> = roots.iter().cloned().map(|r| (r, 0)).collect();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    let mut found_keys: HashSet<String> = HashSet::new();
+    let mut results: Vec<DetectedTarget> = Vec::new();
+    let mut visited = 0usize;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if visited >= MAX_DIRS_VISITED {
+            break;
+        }
+        let dir_key = dir.to_string_lossy().to_ascii_lowercase();
+        if !seen_dirs.insert(dir_key) {
+            continue;
+        }
+        visited += 1;
+
+        if dir.join(GAME_EXE_NAME).is_file() {
+            let key = dir.to_string_lossy().to_ascii_lowercase();
+            if found_keys.insert(key) {
+                let has_existing = dir.join(ORIG_BACKUP_DLL_NAME).is_file()
+                    || dir.join(CONFIG_FILE_NAME).is_file();
+                results.push(DetectedTarget {
+                    path: dir,
+                    mode: DeployMode::GameRootProxy,
+                    label: "GTA VI 游戏根目录".to_owned(),
+                    has_existing_mod: has_existing,
+                });
+            }
+            continue;
+        }
+
+        if is_detected_launcher_mods_dir(&dir) {
+            let key = dir.to_string_lossy().to_ascii_lowercase();
+            if found_keys.insert(key) {
+                let has_existing =
+                    dir.join(NATIVE_MOD_DLL_NAME).is_file() || dir.join(CONFIG_FILE_NAME).is_file();
+                results.push(DetectedTarget {
+                    path: dir,
+                    mode: DeployMode::NativeModsFolder,
+                    label: "启动器 mods 目录".to_owned(),
+                    has_existing_mod: has_existing,
+                });
+            }
+            continue;
+        }
+
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let lower = name_str.to_ascii_lowercase();
+            if should_skip_scan_dir(&lower) {
+                continue;
+            }
+            if depth == 0 || is_promising_scan_dir(&lower) {
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        let rank = |t: &DetectedTarget| match (t.mode, t.has_existing_mod) {
+            (DeployMode::NativeModsFolder, true) => 0u8,
+            (DeployMode::NativeModsFolder, false) => 1u8,
+            (DeployMode::GameRootProxy, true) => 2u8,
+            (DeployMode::GameRootProxy, false) => 3u8,
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.path.as_os_str().cmp(b.path.as_os_str()))
+    });
+    results
+}
+
+fn should_skip_scan_dir(lower: &str) -> bool {
+    lower.starts_with('.')
+        || lower.starts_with('$')
+        || matches!(
+            lower,
+            "windows"
+                | "program files"
+                | "program files (x86)"
+                | "programdata"
+                | "system volume information"
+                | "recovery"
+                | "perflogs"
+                | "msocache"
+                | "appdata"
+                | "users"
+                | "node_modules"
+                | "target"
+                | "steamapps"
+                | "epic games"
+                | "riot games"
+                | "nvidia"
+                | "amd"
+                | "intel"
+                | "temp"
+                | "tmp"
+                | "cache"
+                | "onedrive"
+        )
+}
+
+fn is_promising_scan_dir(lower: &str) -> bool {
+    lower == "mods"
+        || [
+            "gta", "vodka", "larp", "darner", "victory", "americas", "scarlett", "rockstar",
+            "game", "gamer", "mod", "lau", "xbox", "emu", "radio",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn is_detected_launcher_mods_dir(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("mods") {
+        return false;
+    }
+    if dir.join(NATIVE_MOD_DLL_NAME).is_file() || dir.join(CONFIG_FILE_NAME).is_file() {
+        return true;
+    }
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let parent_lower = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ["vodka", "larp", "darner", "victory", "gta", "americas"]
+        .iter()
+        .any(|kw| parent_lower.contains(kw))
+    {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if fname.ends_with(".exe")
+                && ["vodka", "larp", "darner", "victory", "gta"]
+                    .iter()
+                    .any(|kw| fname.contains(kw))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Locates a pre-built custom radio DLL near the manager executable or in workspace `target/`.

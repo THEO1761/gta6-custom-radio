@@ -370,6 +370,229 @@ fn is_media_vk(vk: u16) -> bool {
     (VK_MEDIA_NEXT_TRACK..=VK_MEDIA_PLAY_PAUSE).contains(&vk)
 }
 
-fn is_modifier_vk(vk: u16) -> bool {
+/// Returns `true` for keyboard modifier virtual keys (`Ctrl`, `Shift`, `Alt`).
+pub fn is_modifier_vk(vk: u16) -> bool {
     matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU)
+}
+
+const PAD_FORMAT_ORDER: &[(u16, &str)] = &[
+    (pad_bits::DPAD_LEFT, "DpadLeft"),
+    (pad_bits::DPAD_RIGHT, "DpadRight"),
+    (pad_bits::DPAD_UP, "DpadUp"),
+    (pad_bits::DPAD_DOWN, "DpadDown"),
+    (pad_bits::LB, "LB"),
+    (pad_bits::RB, "RB"),
+    (pad_bits::LT, "LT"),
+    (pad_bits::RT, "RT"),
+    (pad_bits::A, "A"),
+    (pad_bits::B, "B"),
+    (pad_bits::X, "X"),
+    (pad_bits::Y, "Y"),
+    (pad_bits::LS, "LS"),
+    (pad_bits::RS, "RS"),
+    (pad_bits::VIEW, "View"),
+    (pad_bits::START, "Start"),
+];
+
+/// Formats a live XInput `pad_bits` mask into the canonical `+`-separated chord token string.
+pub fn format_pad_mask(mask: u16) -> String {
+    let mut parts = Vec::new();
+    for &(bit, name) in PAD_FORMAT_ORDER {
+        if (mask & bit) != 0 {
+            parts.push(name);
+        }
+    }
+    parts.join("+")
+}
+
+/// All Win32 virtual keys supported for live press-to-bind capture (excluding `Esc`, which cancels).
+pub const BINDABLE_VKS: &[u16] = &[
+    // Modifiers
+    VK_CONTROL,
+    VK_SHIFT,
+    VK_MENU,
+    // Media keys
+    VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PREV_TRACK,
+    VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_STOP,
+    // Digits 0..9
+    0x30,
+    0x31,
+    0x32,
+    0x33,
+    0x34,
+    0x35,
+    0x36,
+    0x37,
+    0x38,
+    0x39,
+    // Letters A..Z
+    0x41,
+    0x42,
+    0x43,
+    0x44,
+    0x45,
+    0x46,
+    0x47,
+    0x48,
+    0x49,
+    0x4A,
+    0x4B,
+    0x4C,
+    0x4D,
+    0x4E,
+    0x4F,
+    0x50,
+    0x51,
+    0x52,
+    0x53,
+    0x54,
+    0x55,
+    0x56,
+    0x57,
+    0x58,
+    0x59,
+    0x5A,
+    // Numpad 0..9
+    0x60,
+    0x61,
+    0x62,
+    0x63,
+    0x64,
+    0x65,
+    0x66,
+    0x67,
+    0x68,
+    0x69,
+    // Function keys F1..F24
+    0x70,
+    0x71,
+    0x72,
+    0x73,
+    0x74,
+    0x75,
+    0x76,
+    0x77,
+    0x78,
+    0x79,
+    0x7A,
+    0x7B,
+    0x7C,
+    0x7D,
+    0x7E,
+    0x7F,
+    0x80,
+    0x81,
+    0x82,
+    0x83,
+    0x84,
+    0x85,
+    0x86,
+    0x87,
+    // Navigation & editing keys
+    VK_TAB,
+    VK_SPACE,
+    VK_RETURN,
+    VK_BACK,
+    VK_INSERT,
+    VK_DELETE,
+    VK_HOME,
+    VK_END,
+    VK_PRIOR,
+    VK_NEXT,
+    VK_LEFT,
+    VK_UP,
+    VK_RIGHT,
+    VK_DOWN,
+    // Punctuation / OEM keys
+    VK_OEM_4,
+    VK_OEM_6,
+    VK_OEM_5,
+    VK_OEM_1,
+    VK_OEM_PLUS,
+    VK_OEM_COMMA,
+    VK_OEM_MINUS,
+    VK_OEM_PERIOD,
+    VK_OEM_2,
+    VK_OEM_3,
+    VK_OEM_7,
+];
+
+/// Converts a supported Win32 VK code into its canonical configuration token name.
+pub fn vk_to_token(vk: u16) -> Option<String> {
+    let static_name = match vk {
+        VK_CONTROL => Some("Ctrl"),
+        VK_SHIFT => Some("Shift"),
+        VK_MENU => Some("Alt"),
+        VK_MEDIA_NEXT_TRACK => Some("MediaNext"),
+        VK_MEDIA_PREV_TRACK => Some("MediaPrev"),
+        VK_MEDIA_PLAY_PAUSE => Some("MediaPlayPause"),
+        VK_MEDIA_STOP => Some("MediaStop"),
+        VK_OEM_4 => Some("["),
+        VK_OEM_6 => Some("]"),
+        VK_OEM_5 => Some("\\"),
+        VK_OEM_1 => Some(";"),
+        VK_OEM_PLUS => Some("="),
+        VK_OEM_COMMA => Some(","),
+        VK_OEM_MINUS => Some("-"),
+        VK_OEM_PERIOD => Some("."),
+        VK_OEM_2 => Some("/"),
+        VK_OEM_3 => Some("`"),
+        VK_OEM_7 => Some("'"),
+        VK_TAB => Some("Tab"),
+        VK_SPACE => Some("Space"),
+        VK_RETURN => Some("Enter"),
+        VK_ESCAPE => Some("Esc"),
+        VK_BACK => Some("Backspace"),
+        VK_INSERT => Some("Insert"),
+        VK_DELETE => Some("Delete"),
+        VK_HOME => Some("Home"),
+        VK_END => Some("End"),
+        VK_PRIOR => Some("PageUp"),
+        VK_NEXT => Some("PageDown"),
+        VK_LEFT => Some("Left"),
+        VK_UP => Some("Up"),
+        VK_RIGHT => Some("Right"),
+        VK_DOWN => Some("Down"),
+        _ => None,
+    };
+    if let Some(name) = static_name {
+        return Some(name.to_owned());
+    }
+    if (0x30..=0x39).contains(&vk) || (0x41..=0x5A).contains(&vk) {
+        return Some((vk as u8 as char).to_string());
+    }
+    if (VK_NUMPAD0..=VK_NUMPAD0 + 9).contains(&vk) {
+        return Some(format!("Numpad{}", vk - VK_NUMPAD0));
+    }
+    if (VK_F1..=VK_F1 + 23).contains(&vk) {
+        return Some(format!("F{}", vk - VK_F1 + 1));
+    }
+    None
+}
+
+/// Formats a set of pressed Win32 VK codes into a canonical `+`-separated chord (modifiers first).
+pub fn format_key_chord(vks: &[u16]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for &modifier in &[VK_CONTROL, VK_SHIFT, VK_MENU] {
+        if vks.contains(&modifier) {
+            if let Some(tok) = vk_to_token(modifier) {
+                parts.push(tok);
+            }
+        }
+    }
+    let mut mains: Vec<u16> = vks
+        .iter()
+        .copied()
+        .filter(|&vk| !is_modifier_vk(vk) && vk != VK_ESCAPE)
+        .collect();
+    mains.sort_unstable();
+    mains.dedup();
+    for vk in mains {
+        if let Some(tok) = vk_to_token(vk) {
+            parts.push(tok);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("+"))
 }

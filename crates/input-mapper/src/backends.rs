@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::bindings::{pad_bits, InputBindings, RadioAction};
+use crate::bindings::{pad_bits, InputBindings, RadioAction, BINDABLE_VKS};
 use crate::state_machine::ChordDetector;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -78,14 +78,20 @@ impl XInputLoader {
     }
 
     fn poll_pad_mask(&self) -> u16 {
+        self.poll_pad_state().0
+    }
+
+    fn poll_pad_state(&self) -> (u16, usize) {
         let Some(get_state) = self.get_state else {
-            return 0;
+            return (0, 0);
         };
 
         let mut combined = 0u16;
+        let mut connected = 0usize;
         for user in 0..XINPUT_MAX_USERS {
             let mut state = XInputState::default();
             if unsafe { get_state(user, &mut state) } == ERROR_SUCCESS {
+                connected += 1;
                 let mut mask = state.gamepad.w_buttons & !(pad_bits::LT | pad_bits::RT);
                 if state.gamepad.b_left_trigger >= TRIGGER_THRESHOLD {
                     mask |= pad_bits::LT;
@@ -96,7 +102,44 @@ impl XInputLoader {
                 combined |= mask;
             }
         }
-        combined
+        (combined, connected)
+    }
+}
+
+/// Reusable on-demand poller for live press-to-bind gamepad & keyboard capture in desktop UIs.
+pub struct LiveInputPoller {
+    xinput: XInputLoader,
+}
+
+impl Default for LiveInputPoller {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveInputPoller {
+    pub fn new() -> Self {
+        Self {
+            xinput: XInputLoader::load(),
+        }
+    }
+
+    /// Returns `(combined_pad_bits, connected_xinput_controllers)` across slots `0..4`.
+    pub fn poll_gamepad(&self) -> (u16, usize) {
+        self.xinput.poll_pad_state()
+    }
+
+    /// Returns all currently pressed bindable Win32 virtual keys (excluding `Esc`).
+    pub fn poll_keyboard_vks(&self) -> Vec<u16> {
+        let mut out = Vec::new();
+        poll_pressed_vks(BINDABLE_VKS, &mut out);
+        out
+    }
+
+    /// Returns `true` if `Esc` (`VK_ESCAPE`) is currently held (used to cancel capture).
+    pub fn is_escape_pressed(&self) -> bool {
+        const VK_ESCAPE: i32 = 0x1B;
+        unsafe { GetAsyncKeyState(VK_ESCAPE) < 0 }
     }
 }
 

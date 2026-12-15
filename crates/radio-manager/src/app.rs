@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Shape,
     Stroke, TextStyle, Vec2,
 };
+use input_mapper::{format_key_chord, format_pad_mask, is_modifier_vk, LiveInputPoller};
 use radio_core::config::{ControlsConfig, PlaybackMode, RadioConfig, StationConfig};
 use radio_core::cover::{load_or_generate_cover, COVER_SIZE};
 use radio_core::metadata::{is_supported_audio, read_track_meta};
 
 use radio_manager::deploy::{
     detect_initial_target_dir, find_built_mod_dll, inspect_target_dir, install_or_update_mod,
-    load_manager_prefs, save_manager_prefs, uninstall_mod, DeployMode, ManagerPrefs,
-    TargetInstallStatus,
+    load_manager_prefs, save_manager_prefs, scan_candidate_target_dirs, uninstall_mod, DeployMode,
+    DetectedTarget, ManagerPrefs, TargetInstallStatus,
 };
 use radio_manager::fonts::install_chinese_fonts;
 
@@ -83,41 +85,118 @@ struct StatusToast {
     message: String,
 }
 
-#[derive(Debug, Clone)]
-struct KeybindBuffers {
-    next_track_key: String,
-    prev_track_key: String,
-    pause_key: String,
-    cycle_mode_key: String,
-    next_bank_key: String,
-    prev_bank_key: String,
-    hot_reload_key: String,
-    toggle_master_key: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureTarget {
+    Gamepad(usize),
+    KeyboardAdd(usize),
+    KeyboardReplace(usize, usize),
 }
 
-impl KeybindBuffers {
-    fn from_controls(controls: &ControlsConfig) -> Self {
-        Self {
-            next_track_key: format_key_list(&controls.next_track_key),
-            prev_track_key: format_key_list(&controls.prev_track_key),
-            pause_key: format_key_list(&controls.pause_key),
-            cycle_mode_key: format_key_list(&controls.cycle_mode_key),
-            next_bank_key: format_key_list(&controls.next_bank_key),
-            prev_bank_key: format_key_list(&controls.prev_bank_key),
-            hot_reload_key: format_key_list(&controls.hot_reload_key),
-            toggle_master_key: format_key_list(&controls.toggle_master_key),
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptureSession {
+    target: CaptureTarget,
+    armed: bool,
+    peak_pad_mask: u16,
+    peak_key_vks: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CaptureStep {
+    Pending,
+    Cancelled,
+    Committed(String),
+}
+
+const CONTROL_ACTION_META: [(&str, &str); 8] = [
+    ("下一首", "自定义与原版 20 个音乐台通用"),
+    ("上一首", "回到历史上一首 / 重播当前曲目"),
+    ("暂停 / 继续", "仅作用于自定义电台播放流"),
+    ("切换播放模式", "随机 → 顺序 → 单曲循环"),
+    ("下一个 Bank", "自定义频道超过 2 个时翻组"),
+    ("上一个 Bank", "切回上一组自定义电台频道"),
+    ("热重载配置", "立即重新读取配置、歌单与封面"),
+    ("电台总开关", "临时关闭 / 恢复自定义音频注入"),
+];
+
+fn advance_pad_capture(
+    session: &mut CaptureSession,
+    live_pad_mask: u16,
+    esc_pressed: bool,
+) -> CaptureStep {
+    if esc_pressed {
+        return CaptureStep::Cancelled;
+    }
+    if !session.armed {
+        if live_pad_mask == 0 {
+            session.armed = true;
+        }
+        return CaptureStep::Pending;
+    }
+    if live_pad_mask != 0 {
+        session.peak_pad_mask |= live_pad_mask;
+        return CaptureStep::Pending;
+    }
+    if session.peak_pad_mask != 0 {
+        let formatted = format_pad_mask(session.peak_pad_mask);
+        if !formatted.is_empty() {
+            return CaptureStep::Committed(formatted);
         }
     }
+    CaptureStep::Pending
+}
 
-    fn sync_to_controls(&self, controls: &mut ControlsConfig) {
-        controls.next_track_key = parse_key_list(&self.next_track_key);
-        controls.prev_track_key = parse_key_list(&self.prev_track_key);
-        controls.pause_key = parse_key_list(&self.pause_key);
-        controls.cycle_mode_key = parse_key_list(&self.cycle_mode_key);
-        controls.next_bank_key = parse_key_list(&self.next_bank_key);
-        controls.prev_bank_key = parse_key_list(&self.prev_bank_key);
-        controls.hot_reload_key = parse_key_list(&self.hot_reload_key);
-        controls.toggle_master_key = parse_key_list(&self.toggle_master_key);
+fn advance_key_capture(
+    session: &mut CaptureSession,
+    live_vks: &[u16],
+    esc_pressed: bool,
+) -> CaptureStep {
+    if esc_pressed {
+        return CaptureStep::Cancelled;
+    }
+    if !session.armed {
+        if live_vks.is_empty() {
+            session.armed = true;
+        }
+        return CaptureStep::Pending;
+    }
+
+    let has_non_modifier = live_vks.iter().any(|&vk| !is_modifier_vk(vk));
+    if has_non_modifier {
+        session.peak_key_vks = live_vks.to_vec();
+        return CaptureStep::Pending;
+    }
+
+    if !session.peak_key_vks.is_empty() {
+        if let Some(formatted) = format_key_chord(&session.peak_key_vks) {
+            return CaptureStep::Committed(formatted);
+        }
+    }
+    CaptureStep::Pending
+}
+
+fn pad_field_mut(controls: &mut ControlsConfig, idx: usize) -> &mut String {
+    match idx {
+        0 => &mut controls.next_track_pad,
+        1 => &mut controls.prev_track_pad,
+        2 => &mut controls.pause_pad,
+        3 => &mut controls.cycle_mode_pad,
+        4 => &mut controls.next_bank_pad,
+        5 => &mut controls.prev_bank_pad,
+        6 => &mut controls.hot_reload_pad,
+        _ => &mut controls.toggle_master_pad,
+    }
+}
+
+fn key_list_mut(controls: &mut ControlsConfig, idx: usize) -> &mut Vec<String> {
+    match idx {
+        0 => &mut controls.next_track_key,
+        1 => &mut controls.prev_track_key,
+        2 => &mut controls.pause_key,
+        3 => &mut controls.cycle_mode_key,
+        4 => &mut controls.next_bank_key,
+        5 => &mut controls.prev_bank_key,
+        6 => &mut controls.hot_reload_key,
+        _ => &mut controls.toggle_master_key,
     }
 }
 
@@ -207,20 +286,6 @@ pub fn compute_slot_badges(stations: &[StationConfig]) -> Vec<Option<(usize, usi
             Some((bank, slot))
         })
         .collect()
-}
-
-/// Parses comma-separated shortcut text into trimmed non-empty key chord tokens.
-pub fn parse_key_list(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-/// Formats key chord tokens as a comma-separated editable string.
-pub fn format_key_list(keys: &[String]) -> String {
-    keys.join(", ")
 }
 
 /// Extracts an uppercase display extension badge (e.g. `"FLAC"`, `"MP3"`) from a track file name.
@@ -509,8 +574,8 @@ fn render_field_label(ui: &mut egui::Ui, label: &str) {
 pub struct RadioManagerApp {
     deploy_mode: DeployMode,
     target_dir_input: String,
+    detected_targets: Vec<DetectedTarget>,
     config: RadioConfig,
-    keybind_buffers: KeybindBuffers,
     selected_station: Option<usize>,
     active_tab: ActiveTab,
     track_search: String,
@@ -522,6 +587,10 @@ pub struct RadioManagerApp {
     detected_mod_dll: Option<PathBuf>,
     cover_textures: HashMap<CoverCacheKey, egui::TextureHandle>,
     track_cache: TrackCache,
+    input_poller: LiveInputPoller,
+    capture: Option<CaptureSession>,
+    live_pad_mask: u16,
+    connected_pads: usize,
 }
 
 impl RadioManagerApp {
@@ -530,10 +599,10 @@ impl RadioManagerApp {
 
         let cli_dir = std::env::args_os().nth(1).map(PathBuf::from);
         let saved_prefs = load_manager_prefs();
-        let initial_dir = detect_initial_target_dir(cli_dir.as_deref(), saved_prefs.as_ref());
-        let has_initial_dir = initial_dir.is_some();
+        let mut initial_dir = detect_initial_target_dir(cli_dir.as_deref(), saved_prefs.as_ref());
+        let detected_targets = scan_candidate_target_dirs();
 
-        let deploy_mode = match (&initial_dir, &saved_prefs) {
+        let mut deploy_mode = match (&initial_dir, &saved_prefs) {
             (Some(dir), _)
                 if dir.join("game_scarlett_master.exe").is_file()
                     && !dir.join("gta6_custom_radio.dll").is_file() =>
@@ -544,6 +613,14 @@ impl RadioManagerApp {
             _ => DeployMode::NativeModsFolder,
         };
 
+        if initial_dir.is_none() {
+            if let Some(best) = detected_targets.first() {
+                initial_dir = Some(best.path.clone());
+                deploy_mode = best.mode;
+            }
+        }
+
+        let has_initial_dir = initial_dir.is_some();
         let target_dir_input = initial_dir
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
@@ -553,8 +630,8 @@ impl RadioManagerApp {
         let mut app = Self {
             deploy_mode,
             target_dir_input,
+            detected_targets,
             config: RadioConfig::default(),
-            keybind_buffers: KeybindBuffers::from_controls(&ControlsConfig::default()),
             selected_station: None,
             active_tab: if has_initial_dir {
                 ActiveTab::Stations
@@ -570,6 +647,10 @@ impl RadioManagerApp {
             detected_mod_dll,
             cover_textures: HashMap::new(),
             track_cache: TrackCache::default(),
+            input_poller: LiveInputPoller::new(),
+            capture: None,
+            live_pad_mask: 0,
+            connected_pads: 0,
         };
 
         if has_initial_dir {
@@ -640,7 +721,6 @@ impl RadioManagerApp {
                 } else {
                     Some(0)
                 };
-                self.keybind_buffers = KeybindBuffers::from_controls(&cfg.controls);
                 self.config = cfg;
                 self.dirty = false;
                 self.track_search.clear();
@@ -678,8 +758,6 @@ impl RadioManagerApp {
             });
             return;
         }
-        self.keybind_buffers
-            .sync_to_controls(&mut self.config.controls);
         let path = self.config_path();
         match self.config.save(&path) {
             Ok(()) => {
@@ -792,7 +870,6 @@ impl RadioManagerApp {
                 self.refresh_target_flags();
                 if report.removed_config_and_data {
                     self.config = RadioConfig::default();
-                    self.keybind_buffers = KeybindBuffers::from_controls(&self.config.controls);
                     self.selected_station = if self.config.stations.is_empty() {
                         None
                     } else {
@@ -846,6 +923,160 @@ impl RadioManagerApp {
                 is_error: true,
                 message: format!("无法打开资源管理器：{err}"),
             });
+        }
+    }
+
+    fn pick_target_dir_dialog(&mut self) {
+        let mut dialog =
+            rfd::FileDialog::new().set_title("选择启动器 mods 文件夹或 GTA VI 游戏根目录");
+        let cur = self.target_dir();
+        if cur.is_dir() {
+            dialog = dialog.set_directory(&cur);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            self.apply_selected_target_dir(folder, None);
+        }
+    }
+
+    fn apply_selected_target_dir(&mut self, folder: PathBuf, explicit_mode: Option<DeployMode>) {
+        self.target_dir_input = folder.to_string_lossy().into_owned();
+        if let Some(mode) = explicit_mode {
+            self.deploy_mode = mode;
+        } else if folder.join("game_scarlett_master.exe").is_file()
+            && !folder.join("gta6_custom_radio.dll").is_file()
+        {
+            self.deploy_mode = DeployMode::GameRootProxy;
+        } else if folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("mods"))
+            .unwrap_or(false)
+        {
+            self.deploy_mode = DeployMode::NativeModsFolder;
+        }
+        self.reload_config_from_target(true);
+    }
+
+    fn rescan_candidate_targets(&mut self) {
+        self.detected_targets = scan_candidate_target_dirs();
+        if self.detected_targets.is_empty() {
+            self.status_toast = Some(StatusToast {
+                is_error: true,
+                message: "未自动扫描到启动器 mods 或游戏目录，请点击「选择目录...」手动浏览定位"
+                    .to_owned(),
+            });
+        } else {
+            let count = self.detected_targets.len();
+            if !self.has_target_dir() {
+                if let Some(best) = self.detected_targets.first().cloned() {
+                    self.apply_selected_target_dir(best.path, Some(best.mode));
+                }
+            }
+            self.status_toast = Some(StatusToast {
+                is_error: false,
+                message: format!("自动扫描完成：发现 {count} 个可用目录，可点击下方列表一键选用"),
+            });
+        }
+    }
+
+    fn start_capture(&mut self, target: CaptureTarget) {
+        let (pad_mask, _) = self.input_poller.poll_gamepad();
+        let key_vks = self.input_poller.poll_keyboard_vks();
+        let armed = match target {
+            CaptureTarget::Gamepad(_) => pad_mask == 0,
+            CaptureTarget::KeyboardAdd(_) | CaptureTarget::KeyboardReplace(_, _) => {
+                key_vks.is_empty()
+            }
+        };
+        self.capture = Some(CaptureSession {
+            target,
+            armed,
+            peak_pad_mask: 0,
+            peak_key_vks: Vec::new(),
+        });
+    }
+
+    fn poll_live_inputs_and_capture(&mut self, ctx: &egui::Context) {
+        let (pad_mask, connected) = self.input_poller.poll_gamepad();
+        self.live_pad_mask = pad_mask;
+        self.connected_pads = connected;
+
+        if self.capture.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
+        let Some(mut session) = self.capture.take() else {
+            return;
+        };
+
+        let esc = self.input_poller.is_escape_pressed();
+        let step = match session.target {
+            CaptureTarget::Gamepad(_) => advance_pad_capture(&mut session, pad_mask, esc),
+            CaptureTarget::KeyboardAdd(_) | CaptureTarget::KeyboardReplace(_, _) => {
+                let vks = self.input_poller.poll_keyboard_vks();
+                advance_key_capture(&mut session, &vks, esc)
+            }
+        };
+
+        match step {
+            CaptureStep::Pending => {
+                self.capture = Some(session);
+            }
+            CaptureStep::Cancelled => {
+                self.status_toast = Some(StatusToast {
+                    is_error: false,
+                    message: "已取消实时按键录入".to_owned(),
+                });
+            }
+            CaptureStep::Committed(chord) => {
+                match session.target {
+                    CaptureTarget::Gamepad(row_idx) => {
+                        *pad_field_mut(&mut self.config.controls, row_idx) = chord.clone();
+                        self.dirty = true;
+                        let action_name = CONTROL_ACTION_META[row_idx].0;
+                        self.status_toast = Some(StatusToast {
+                            is_error: false,
+                            message: format!("已录入「{action_name}」手柄组合键：{chord}"),
+                        });
+                    }
+                    CaptureTarget::KeyboardAdd(row_idx) => {
+                        let list = key_list_mut(&mut self.config.controls, row_idx);
+                        if !list.iter().any(|k| k.eq_ignore_ascii_case(&chord)) {
+                            list.push(chord.clone());
+                            self.dirty = true;
+                        }
+                        let action_name = CONTROL_ACTION_META[row_idx].0;
+                        self.status_toast = Some(StatusToast {
+                            is_error: false,
+                            message: format!("已添加「{action_name}」键盘快捷键：{chord}"),
+                        });
+                    }
+                    CaptureTarget::KeyboardReplace(row_idx, chip_idx) => {
+                        let list = key_list_mut(&mut self.config.controls, row_idx);
+                        if chip_idx < list.len() {
+                            list[chip_idx] = chord.clone();
+                        } else {
+                            list.push(chord.clone());
+                        }
+                        // Deduplicate while preserving order.
+                        let mut deduped: Vec<String> = Vec::with_capacity(list.len());
+                        for item in list.drain(..) {
+                            if !deduped.iter().any(|k| k.eq_ignore_ascii_case(&item)) {
+                                deduped.push(item);
+                            }
+                        }
+                        *list = deduped;
+                        self.dirty = true;
+                        let action_name = CONTROL_ACTION_META[row_idx].0;
+                        self.status_toast = Some(StatusToast {
+                            is_error: false,
+                            message: format!("已更新「{action_name}」键盘快捷键：{chord}"),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -988,6 +1219,9 @@ impl RadioManagerApp {
                                     })
                                     .rounding(Rounding::same(7.0));
                                     if ui.add(btn).clicked() {
+                                        if self.active_tab != tab {
+                                            self.capture = None;
+                                        }
                                         self.active_tab = tab;
                                     }
                                 }
@@ -1571,33 +1805,56 @@ impl RadioManagerApp {
                                 });
                             });
 
-                            // Row 2: Music Folder
+                            // Row 2: Music Folder (click-to-pick, no manual typing required)
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
-                                render_field_label(ui, "音乐文件夹路径");
+                                render_field_label(ui, "音乐文件夹（点击浏览选择本地歌单目录）");
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
-                                    let btn_area = 166.0_f32;
+                                    let btn_area = 176.0_f32;
                                     let folder_w = (avail_w - btn_area).max(180.0);
-                                    if ui
-                                        .add_sized(
-                                            [folder_w, 30.0],
-                                            egui::TextEdit::singleline(&mut station.folder)
-                                                .margin(Margin::symmetric(10.0, 6.0))
-                                                .hint_text("选择本地音乐文件夹或相对路径"),
-                                        )
-                                        .changed()
-                                    {
-                                        edited = true;
-                                    }
-                                    if ui
-                                        .add_sized([86.0, 30.0], egui::Button::new("选择目录..."))
+                                    let has_folder = !station.folder.trim().is_empty();
+                                    let folder_text = if has_folder {
+                                        station.folder.as_str()
+                                    } else {
+                                        "尚未选择音乐文件夹 — 点击浏览..."
+                                    };
+                                    let path_btn = egui::Button::new(
+                                        RichText::new(folder_text).monospace().size(12.5).color(
+                                            if has_folder { TEXT_PRIMARY } else { TEXT_MUTED },
+                                        ),
+                                    )
+                                    .fill(BG_INPUT)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                                    .rounding(Rounding::same(7.0))
+                                    .truncate();
+
+                                    let pick_clicked = ui
+                                        .add_sized([folder_w, 30.0], path_btn)
+                                        .on_hover_text(if has_folder {
+                                            station.folder.as_str()
+                                        } else {
+                                            "点击打开文件夹选择框"
+                                        })
                                         .clicked()
-                                    {
-                                        if let Some(folder) = rfd::FileDialog::new()
-                                            .set_title("选择电台音乐文件夹")
-                                            .pick_folder()
+                                        || ui
+                                            .add_sized(
+                                                [96.0, 30.0],
+                                                egui::Button::new("选择目录..."),
+                                            )
+                                            .clicked();
+
+                                    if pick_clicked {
+                                        let mut dlg =
+                                            rfd::FileDialog::new().set_title("选择电台音乐文件夹");
+                                        if let Some(cur) =
+                                            resolve_station_path(&station.folder, &target_dir)
                                         {
+                                            if cur.is_dir() {
+                                                dlg = dlg.set_directory(&cur);
+                                            }
+                                        }
+                                        if let Some(folder) = dlg.pick_folder() {
                                             station.folder = prefer_relative_to(
                                                 &folder,
                                                 &[target_dir.as_path()],
@@ -1871,109 +2128,141 @@ impl RadioManagerApp {
             });
     }
 
-    fn render_global_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_global_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        self.poll_live_inputs_and_capture(ctx);
         let mut edited = false;
+        let mut start_capture_req: Option<CaptureTarget> = None;
+        let mut cancel_capture_req = false;
 
         egui::ScrollArea::vertical()
             .id_salt("global_settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Card 1: Controls & Shortcuts
+                // Card 1: Live Press-to-Bind Controls & Shortcuts
                 card_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("手柄组合键与键盘快捷键")
                                 .size(16.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
-                        render_pill_badge(
-                            ui,
-                            "原版 & 自定义电台通用",
-                            ACCENT_VIOLET.linear_multiply(0.18),
-                            ACCENT_VIOLET,
-                        );
+                        if self.connected_pads > 0 {
+                            render_pill_badge(
+                                ui,
+                                &format!("🎮 已连接 {} 个手柄（支持实时按压录入）", self.connected_pads),
+                                STATUS_GREEN.linear_multiply(0.16),
+                                STATUS_GREEN,
+                            );
+                        } else {
+                            render_pill_badge(
+                                ui,
+                                "未检测到 XInput 手柄",
+                                BG_ELEVATED,
+                                TEXT_MUTED,
+                            );
+                        }
+                        if self.live_pad_mask != 0 {
+                            let live_str = format_pad_mask(self.live_pad_mask);
+                            render_pill_badge(
+                                ui,
+                                &format!("实时按键：{live_str}"),
+                                ACCENT_GOLD.linear_multiply(0.22),
+                                ACCENT_GOLD,
+                            );
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("恢复默认快捷键").clicked() {
+                                self.capture = None;
                                 self.config.controls = ControlsConfig::default();
-                                self.keybind_buffers =
-                                    KeybindBuffers::from_controls(&self.config.controls);
                                 edited = true;
                             }
                         });
                     });
 
                     ui.add_space(6.0);
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(24, 22, 36))
-                        .stroke(Stroke::new(1.0_f32, ACCENT_VIOLET.linear_multiply(0.35)))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(12.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("提示：按住手柄「方向键左 (DpadLeft)」呼出电台轮盘时，组合按 B / X / Y / RT / LT 即可切歌与热重载，零键位冲突。手柄多键用 + 连接（如 DpadLeft+B、DpadLeft+B+Y）；键盘多键用英文逗号分隔（如 Ctrl+], MediaNext）。")
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
+                    if let Some(session) = &self.capture {
+                        let (row_idx, kind_label) = match session.target {
+                            CaptureTarget::Gamepad(i) => (i, "手柄组合键"),
+                            CaptureTarget::KeyboardAdd(i) | CaptureTarget::KeyboardReplace(i, _) => {
+                                (i, "键盘快捷键")
+                            }
+                        };
+                        let action_name = CONTROL_ACTION_META[row_idx].0;
+                        let live_preview = match session.target {
+                            CaptureTarget::Gamepad(_) => {
+                                if session.peak_pad_mask != 0 {
+                                    format!(
+                                        "已检测到 {} — 松开所有手柄按键立即确认",
+                                        format_pad_mask(session.peak_pad_mask)
+                                    )
+                                } else {
+                                    "请直接按住你的手柄组合键（如按住 DpadLeft 再按 B），松开自动确认"
+                                        .to_owned()
+                                }
+                            }
+                            CaptureTarget::KeyboardAdd(_) | CaptureTarget::KeyboardReplace(_, _) => {
+                                if !session.peak_key_vks.is_empty() {
+                                    format!(
+                                        "已检测到 {} — 松开按键立即确认",
+                                        format_key_chord(&session.peak_key_vks).unwrap_or_default()
+                                    )
+                                } else {
+                                    "请直接按下你的键盘组合键或媒体键（如 Ctrl+]、MediaNext），松开自动确认"
+                                        .to_owned()
+                                }
+                            }
+                        };
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(44, 20, 34))
+                            .stroke(Stroke::new(1.5_f32, ACCENT_ROSE))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(12.0, 9.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    render_pill_badge(
+                                        ui,
+                                        "⏺ 实时检测中",
+                                        ACCENT_ROSE.linear_multiply(0.26),
+                                        ACCENT_ROSE,
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "正在录入「{action_name}」{kind_label}：{live_preview}（按 Esc 取消）"
+                                        ))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.button("取消").clicked() {
+                                            cancel_capture_req = true;
+                                        }
+                                    });
+                                });
+                            });
+                    } else {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(24, 22, 36))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_VIOLET.linear_multiply(0.35)))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("操作方式：直接点击任意按键胶囊即可进入「实时检测模式」，按下你的真实手柄组合键（支持 1～3 键同时按住后松开）或键盘/媒体键自动录入，无需手动输入！推荐保留 DpadLeft + B / X / Y / RT / LT 零冲突方案。")
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY),
+                                );
+                            });
+                    }
                     ui.add_space(12.0);
 
-                    let c = &mut self.config.controls;
-                    let k = &mut self.keybind_buffers;
-                    let mut rows: [(&str, &str, &mut String, &mut String); 8] = [
-                        (
-                            "下一首",
-                            "自定义与原版 20 个音乐台通用",
-                            &mut c.next_track_pad,
-                            &mut k.next_track_key,
-                        ),
-                        (
-                            "上一首",
-                            "回到历史上一首 / 重播当前曲目",
-                            &mut c.prev_track_pad,
-                            &mut k.prev_track_key,
-                        ),
-                        (
-                            "暂停 / 继续",
-                            "仅作用于自定义电台播放流",
-                            &mut c.pause_pad,
-                            &mut k.pause_key,
-                        ),
-                        (
-                            "切换播放模式",
-                            "随机 → 顺序 → 单曲循环",
-                            &mut c.cycle_mode_pad,
-                            &mut k.cycle_mode_key,
-                        ),
-                        (
-                            "下一个 Bank",
-                            "自定义频道超过 2 个时翻组",
-                            &mut c.next_bank_pad,
-                            &mut k.next_bank_key,
-                        ),
-                        (
-                            "上一个 Bank",
-                            "切回上一组自定义电台频道",
-                            &mut c.prev_bank_pad,
-                            &mut k.prev_bank_key,
-                        ),
-                        (
-                            "热重载配置",
-                            "立即重新读取配置、歌单与封面",
-                            &mut c.hot_reload_pad,
-                            &mut k.hot_reload_key,
-                        ),
-                        (
-                            "电台总开关",
-                            "临时关闭 / 恢复自定义音频注入",
-                            &mut c.toggle_master_pad,
-                            &mut k.toggle_master_key,
-                        ),
-                    ];
-
-                    let col_op_w = 220.0_f32;
-                    let col_pad_w = 240.0_f32;
-                    let col_key_w = (ui.available_width() - col_op_w - col_pad_w - 44.0).max(280.0);
+                    let avail_w = ui.available_width();
+                    let col_op_w = 215.0_f32;
+                    let col_pad_w = 265.0_f32;
+                    let col_key_w = (avail_w - col_op_w - col_pad_w - 44.0).max(260.0);
 
                     // Table header
                     ui.horizontal(|ui| {
@@ -1991,7 +2280,7 @@ impl RadioManagerApp {
                         ui.add_sized(
                             [col_pad_w, 20.0],
                             egui::Label::new(
-                                RichText::new("手柄组合键")
+                                RichText::new("手柄组合键（点击后按手柄录入）")
                                     .size(12.0)
                                     .strong()
                                     .color(TEXT_MUTED),
@@ -2001,7 +2290,7 @@ impl RadioManagerApp {
                         ui.add_sized(
                             [col_key_w, 20.0],
                             egui::Label::new(
-                                RichText::new("键盘快捷键（英文逗号分隔）")
+                                RichText::new("键盘 / 媒体键（点击胶囊重录，点 + 添加）")
                                     .size(12.0)
                                     .strong()
                                     .color(TEXT_MUTED),
@@ -2010,9 +2299,8 @@ impl RadioManagerApp {
                     });
                     ui.add_space(4.0);
 
-                    for (row_idx, (label, desc, pad_field, key_buf)) in
-                        rows.iter_mut().enumerate()
-                    {
+                    let active_capture = self.capture.clone();
+                    for (row_idx, (label, desc)) in CONTROL_ACTION_META.iter().enumerate() {
                         let bg = if row_idx % 2 == 1 {
                             BG_ROW_ALT
                         } else {
@@ -2024,6 +2312,7 @@ impl RadioManagerApp {
                             .inner_margin(Margin::symmetric(8.0, 7.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    // Col 1: Action title & description
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(col_op_w, 34.0),
                                         Layout::top_down(Align::LEFT),
@@ -2043,33 +2332,273 @@ impl RadioManagerApp {
                                         },
                                     );
                                     ui.add_space(10.0);
-                                    if ui
-                                        .add_sized(
-                                            [col_pad_w, 30.0],
-                                            egui::TextEdit::singleline(*pad_field)
-                                                .margin(Margin::symmetric(10.0, 6.0))
-                                                .hint_text("留空表示不绑定手柄"),
-                                        )
-                                        .changed()
-                                    {
-                                        edited = true;
-                                    }
+
+                                    // Col 2: Live Gamepad Capture Button + Clear
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(col_pad_w, 34.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let is_capturing_pad = matches!(
+                                                active_capture.as_ref().map(|c| c.target),
+                                                Some(CaptureTarget::Gamepad(i)) if i == row_idx
+                                            );
+                                            let pad_val =
+                                                pad_field_mut(&mut self.config.controls, row_idx)
+                                                    .clone();
+                                            let has_pad = !pad_val.trim().is_empty();
+
+                                            let (btn_text, fill, stroke, text_col) =
+                                                if is_capturing_pad {
+                                                    let preview = active_capture
+                                                        .as_ref()
+                                                        .map(|s| s.peak_pad_mask)
+                                                        .unwrap_or(0);
+                                                    let txt = if preview != 0 {
+                                                        format!("⏺ {}", format_pad_mask(preview))
+                                                    } else {
+                                                        "⏺ 请按下手柄组合键...".to_owned()
+                                                    };
+                                                    (
+                                                        txt,
+                                                        Color32::from_rgb(56, 22, 40),
+                                                        Stroke::new(1.5_f32, ACCENT_ROSE),
+                                                        Color32::WHITE,
+                                                    )
+                                                } else if has_pad {
+                                                    (
+                                                        format!("🎮 {pad_val}"),
+                                                        BG_INPUT,
+                                                        Stroke::new(
+                                                            1.0_f32,
+                                                            ACCENT_GOLD.linear_multiply(0.45),
+                                                        ),
+                                                        TEXT_PRIMARY,
+                                                    )
+                                                } else {
+                                                    (
+                                                        "点击录入手柄组合键".to_owned(),
+                                                        BG_INPUT,
+                                                        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+                                                        TEXT_MUTED,
+                                                    )
+                                                };
+
+                                            let pad_btn_w = if has_pad && !is_capturing_pad {
+                                                col_pad_w - 34.0
+                                            } else {
+                                                col_pad_w
+                                            };
+                                            let pad_btn = egui::Button::new(
+                                                RichText::new(btn_text)
+                                                    .monospace()
+                                                    .size(12.5)
+                                                    .color(text_col),
+                                            )
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .rounding(Rounding::same(7.0));
+                                            if ui
+                                                .add_sized([pad_btn_w, 30.0], pad_btn)
+                                                .on_hover_text("点击后直接按住手柄按键组合，松开即完成录入")
+                                                .clicked()
+                                            {
+                                                if is_capturing_pad {
+                                                    cancel_capture_req = true;
+                                                } else {
+                                                    start_capture_req =
+                                                        Some(CaptureTarget::Gamepad(row_idx));
+                                                }
+                                            }
+
+                                            if has_pad && !is_capturing_pad {
+                                                let clear_btn = egui::Button::new(
+                                                    RichText::new("×")
+                                                        .size(13.0)
+                                                        .color(TEXT_MUTED),
+                                                )
+                                                .fill(BG_ELEVATED)
+                                                .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                                                .rounding(Rounding::same(6.0));
+                                                if ui
+                                                    .add_sized([28.0, 30.0], clear_btn)
+                                                    .on_hover_text("清除此手柄绑定")
+                                                    .clicked()
+                                                {
+                                                    pad_field_mut(
+                                                        &mut self.config.controls,
+                                                        row_idx,
+                                                    )
+                                                    .clear();
+                                                    edited = true;
+                                                }
+                                            }
+                                        },
+                                    );
                                     ui.add_space(10.0);
-                                    if ui
-                                        .add_sized(
-                                            [col_key_w, 30.0],
-                                            egui::TextEdit::singleline(*key_buf)
-                                                .margin(Margin::symmetric(10.0, 6.0))
-                                                .hint_text("例如：Ctrl+], MediaNext"),
-                                        )
-                                        .changed()
-                                    {
-                                        edited = true;
-                                    }
+
+                                    // Col 3: Live Keyboard Capture Chips + Add Button
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(col_key_w, 34.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let mut remove_chip_idx: Option<usize> = None;
+                                            let keys_snapshot =
+                                                key_list_mut(&mut self.config.controls, row_idx)
+                                                    .clone();
+
+                                            for (chip_idx, key_str) in
+                                                keys_snapshot.iter().enumerate()
+                                            {
+                                                let is_replacing = matches!(
+                                                    active_capture.as_ref().map(|c| c.target),
+                                                    Some(CaptureTarget::KeyboardReplace(i, j))
+                                                        if i == row_idx && j == chip_idx
+                                                );
+                                                let chip_text = if is_replacing {
+                                                    let vks = active_capture
+                                                        .as_ref()
+                                                        .map(|s| s.peak_key_vks.as_slice())
+                                                        .unwrap_or(&[]);
+                                                    format_key_chord(vks)
+                                                        .map(|s| format!("⏺ {s}"))
+                                                        .unwrap_or_else(|| "⏺ 请按键...".to_owned())
+                                                } else {
+                                                    key_str.clone()
+                                                };
+
+                                                egui::Frame::none()
+                                                    .fill(if is_replacing {
+                                                        Color32::from_rgb(56, 22, 40)
+                                                    } else {
+                                                        BG_INPUT
+                                                    })
+                                                    .stroke(Stroke::new(
+                                                        if is_replacing { 1.5_f32 } else { 1.0_f32 },
+                                                        if is_replacing {
+                                                            ACCENT_ROSE
+                                                        } else {
+                                                            ACCENT_CYAN.linear_multiply(0.45)
+                                                        },
+                                                    ))
+                                                    .rounding(Rounding::same(7.0))
+                                                    .inner_margin(Margin::symmetric(8.0, 4.0))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                                            let lbl = ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(chip_text)
+                                                                            .monospace()
+                                                                            .size(12.0)
+                                                                            .color(TEXT_PRIMARY),
+                                                                    )
+                                                                    .sense(Sense::click()),
+                                                                )
+                                                                .on_hover_text("点击重新录入此快捷键");
+                                                            if lbl.clicked() {
+                                                                if is_replacing {
+                                                                    cancel_capture_req = true;
+                                                                } else {
+                                                                    start_capture_req = Some(
+                                                                        CaptureTarget::KeyboardReplace(
+                                                                            row_idx, chip_idx,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            let del = ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        RichText::new("×")
+                                                                            .size(12.0)
+                                                                            .color(TEXT_MUTED),
+                                                                    )
+                                                                    .sense(Sense::click()),
+                                                                )
+                                                                .on_hover_text("删除此快捷键");
+                                                            if del.clicked() {
+                                                                remove_chip_idx = Some(chip_idx);
+                                                            }
+                                                        });
+                                                    });
+                                            }
+
+                                            if let Some(rm) = remove_chip_idx {
+                                                let list = key_list_mut(
+                                                    &mut self.config.controls,
+                                                    row_idx,
+                                                );
+                                                if rm < list.len() {
+                                                    list.remove(rm);
+                                                    edited = true;
+                                                }
+                                            }
+
+                                            let is_adding_key = matches!(
+                                                active_capture.as_ref().map(|c| c.target),
+                                                Some(CaptureTarget::KeyboardAdd(i)) if i == row_idx
+                                            );
+                                            let add_text = if is_adding_key {
+                                                let vks = active_capture
+                                                    .as_ref()
+                                                    .map(|s| s.peak_key_vks.as_slice())
+                                                    .unwrap_or(&[]);
+                                                format_key_chord(vks)
+                                                    .map(|s| format!("⏺ {s}"))
+                                                    .unwrap_or_else(|| "⏺ 请按下键盘键...".to_owned())
+                                            } else {
+                                                "+ 录入键盘".to_owned()
+                                            };
+                                            let add_btn = egui::Button::new(
+                                                RichText::new(add_text).size(12.0).color(
+                                                    if is_adding_key {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        TEXT_SECONDARY
+                                                    },
+                                                ),
+                                            )
+                                            .fill(if is_adding_key {
+                                                Color32::from_rgb(56, 22, 40)
+                                            } else {
+                                                BG_ELEVATED
+                                            })
+                                            .stroke(Stroke::new(
+                                                if is_adding_key { 1.5_f32 } else { 1.0_f32 },
+                                                if is_adding_key {
+                                                    ACCENT_ROSE
+                                                } else {
+                                                    BORDER_HAIRLINE
+                                                },
+                                            ))
+                                            .rounding(Rounding::same(7.0));
+                                            if ui
+                                                .add_sized([92.0, 28.0], add_btn)
+                                                .on_hover_text("点击后按下键盘组合键或媒体键自动添加")
+                                                .clicked()
+                                            {
+                                                if is_adding_key {
+                                                    cancel_capture_req = true;
+                                                } else {
+                                                    start_capture_req =
+                                                        Some(CaptureTarget::KeyboardAdd(row_idx));
+                                                }
+                                            }
+                                        },
+                                    );
                                 });
                             });
                     }
                 });
+
+                if cancel_capture_req {
+                    self.capture = None;
+                } else if let Some(target) = start_capture_req {
+                    self.start_capture(target);
+                }
 
                 ui.add_space(12.0);
 
@@ -2228,8 +2757,6 @@ impl RadioManagerApp {
             });
 
         if edited {
-            self.keybind_buffers
-                .sync_to_controls(&mut self.config.controls);
             self.dirty = true;
         }
     }
@@ -2246,6 +2773,7 @@ impl RadioManagerApp {
                         .rounding(Rounding::same(10.0))
                         .inner_margin(Margin::symmetric(14.0, 10.0))
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 render_pill_badge(
                                     ui,
@@ -2265,7 +2793,7 @@ impl RadioManagerApp {
                     ui.add_space(12.0);
                 }
 
-                // Card 1: Deployment mode cards
+                // Card 1: Deployment mode cards (2-column vertical cards — never overflows horizontally)
                 card_frame().show(ui, |ui| {
                     ui.label(
                         RichText::new("1. 选择 Mod 安装模式")
@@ -2273,27 +2801,29 @@ impl RadioManagerApp {
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
 
-                    let half_w = ((ui.available_width() - 14.0) * 0.5).max(260.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
-                        for (mode, title, badge, desc) in [
-                            (
-                                DeployMode::NativeModsFolder,
-                                "启动器 mods 文件夹",
-                                Some("推荐"),
-                                "直接部署 gta6_custom_radio.dll 至启动器的 mods 目录（如 Vodka / Larp 等），完全不修改游戏本体文件。",
-                            ),
-                            (
-                                DeployMode::GameRootProxy,
-                                "游戏根目录代理模式",
-                                None,
-                                "以 libHttpClient.GDK.dll 代理模式部署至游戏根目录，首次安装自动单次备份原版为 libHttpClient.GDK.orig.dll 并校验 SHA-256。",
-                            ),
-                        ] {
+                    let modes = [
+                        (
+                            DeployMode::NativeModsFolder,
+                            "启动器 mods 文件夹",
+                            Some("推荐"),
+                            "直接部署 gta6_custom_radio.dll 至启动器的 mods 目录（如 Vodka / Larp 等），完全不修改游戏本体文件。",
+                        ),
+                        (
+                            DeployMode::GameRootProxy,
+                            "游戏根目录代理模式",
+                            None,
+                            "以 libHttpClient.GDK.dll 代理模式部署至游戏根目录，首次安装自动单次备份原版为 libHttpClient.GDK.orig.dll 并校验 SHA-256。",
+                        ),
+                    ];
+                    let mut picked_mode: Option<DeployMode> = None;
+
+                    ui.columns(2, |cols| {
+                        for (idx, (mode, title, badge, desc)) in modes.into_iter().enumerate() {
+                            let col = &mut cols[idx];
                             let active = self.deploy_mode == mode;
-                            let resp = egui::Frame::none()
+                            let frame_resp = egui::Frame::none()
                                 .fill(if active {
                                     Color32::from_rgb(28, 32, 46)
                                 } else {
@@ -2305,8 +2835,9 @@ impl RadioManagerApp {
                                 ))
                                 .rounding(Rounding::same(10.0))
                                 .inner_margin(Margin::same(14.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(half_w - 30.0);
+                                .show(col, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.set_min_height(74.0);
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(title)
@@ -2350,25 +2881,36 @@ impl RadioManagerApp {
                                         );
                                     });
                                     ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(desc).size(12.0).color(TEXT_SECONDARY),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(desc).size(12.0).color(TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
                                     );
-                                })
-                                .response;
+                                });
 
-                            if resp.interact(Sense::click()).clicked() && self.deploy_mode != mode {
-                                self.deploy_mode = mode;
-                                self.confirm_uninstall = false;
-                                self.persist_prefs();
-                                self.refresh_target_flags();
+                            let click_resp = col.interact(
+                                frame_resp.response.rect,
+                                col.id().with(("deploy_mode_card", idx)),
+                                Sense::click(),
+                            );
+                            if click_resp.clicked() && self.deploy_mode != mode {
+                                picked_mode = Some(mode);
                             }
                         }
                     });
+
+                    if let Some(mode) = picked_mode {
+                        self.deploy_mode = mode;
+                        self.confirm_uninstall = false;
+                        self.persist_prefs();
+                        self.refresh_target_flags();
+                    }
                 });
 
                 ui.add_space(12.0);
 
-                // Card 2: Target directory + live status dashboard
+                // Card 2: Target directory picker (no manual path typing) + auto-scan candidates + live status
                 card_frame().show(ui, |ui| {
                     ui.label(
                         RichText::new("2. 安装目录与状态检测")
@@ -2378,59 +2920,174 @@ impl RadioManagerApp {
                     );
                     ui.add_space(10.0);
 
-                    render_field_label(ui, "目标目录（启动器 mods 文件夹或 GTA VI 游戏根目录）");
+                    render_field_label(
+                        ui,
+                        "目标目录（支持自动扫描或浏览选择，无需手动输入路径）",
+                    );
                     ui.add_space(4.0);
                     let avail_w = ui.available_width();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let input_w = (avail_w - 318.0).max(220.0);
+                        let buttons_w = 104.0 + 92.0 + 92.0 + 24.0;
+                        let path_w = (avail_w - buttons_w).max(200.0);
+                        let has_dir = self.has_target_dir();
+                        let display_text = if has_dir {
+                            self.target_dir_input.trim()
+                        } else {
+                            "尚未选择目录 — 点击此处或右侧按钮浏览 / 自动扫描"
+                        };
+
+                        let path_btn = egui::Button::new(
+                            RichText::new(display_text)
+                                .monospace()
+                                .size(12.5)
+                                .color(if has_dir { TEXT_PRIMARY } else { TEXT_MUTED }),
+                        )
+                        .fill(BG_INPUT)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if has_dir {
+                                BORDER_STRONG
+                            } else {
+                                ACCENT_ROSE.linear_multiply(0.55)
+                            },
+                        ))
+                        .rounding(Rounding::same(8.0))
+                        .truncate();
+
+                        let pick_clicked = ui
+                            .add_sized([path_w, 34.0], path_btn)
+                            .on_hover_text(if has_dir {
+                                self.target_dir_input.trim()
+                            } else {
+                                "点击打开系统文件夹选择对话框"
+                            })
+                            .clicked()
+                            || ui
+                                .add_sized(
+                                    [104.0, 34.0],
+                                    egui::Button::new(
+                                        RichText::new("选择目录...")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(BG_HOVER)
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_ROSE.linear_multiply(0.7)))
+                                    .rounding(Rounding::same(8.0)),
+                                )
+                                .clicked();
+
+                        if pick_clicked {
+                            self.pick_target_dir_dialog();
+                        }
+
                         if ui
                             .add_sized(
-                                [input_w, 32.0],
-                                egui::TextEdit::singleline(&mut self.target_dir_input)
-                                    .margin(Margin::symmetric(10.0, 6.0))
-                                    .hint_text("例如：C:\\Games\\Launcher\\mods 或 C:\\Games\\GTA6"),
+                                [92.0, 34.0],
+                                egui::Button::new("自动扫描").rounding(Rounding::same(8.0)),
                             )
-                            .changed()
-                        {
-                            self.confirm_uninstall = false;
-                            self.refresh_target_flags();
-                            self.invalidate_previews();
-                        }
-
-                        if ui
-                            .add_sized([102.0, 32.0], egui::Button::new("选择目录..."))
+                            .on_hover_text("自动扫描本地磁盘中的启动器 mods 目录与 GTA VI 游戏根目录")
                             .clicked()
                         {
-                            if let Some(folder) = rfd::FileDialog::new()
-                                .set_title("选择启动器 mods 文件夹或 GTA VI 游戏根目录")
-                                .pick_folder()
-                            {
-                                self.target_dir_input = folder.to_string_lossy().into_owned();
-                                if folder.join("game_scarlett_master.exe").is_file()
-                                    && !folder.join("gta6_custom_radio.dll").is_file()
-                                {
-                                    self.deploy_mode = DeployMode::GameRootProxy;
-                                }
-                                self.reload_config_from_target(true);
-                            }
+                            self.rescan_candidate_targets();
                         }
 
                         if ui
-                            .add_sized([96.0, 32.0], egui::Button::new("打开目录"))
+                            .add_sized(
+                                [92.0, 34.0],
+                                egui::Button::new("打开目录").rounding(Rounding::same(8.0)),
+                            )
                             .on_hover_text("在 Windows 资源管理器中打开当前目录")
                             .clicked()
                         {
                             self.open_target_dir_in_explorer();
                         }
-
-                        if ui
-                            .add_sized([96.0, 32.0], egui::Button::new("加载配置"))
-                            .clicked()
-                        {
-                            self.reload_config_from_target(true);
-                        }
                     });
+
+                    if !self.detected_targets.is_empty() {
+                        ui.add_space(10.0);
+                        let mut choose_target: Option<(PathBuf, DeployMode)> = None;
+                        let current_lower = self.target_dir_input.trim().to_ascii_lowercase();
+
+                        egui::Frame::none()
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(
+                                    RichText::new("自动扫描到的候选目录（点击一键切换）")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                for cand in &self.detected_targets {
+                                    let cand_str = cand.path.to_string_lossy();
+                                    let is_current =
+                                        cand_str.to_ascii_lowercase() == current_lower;
+                                    ui.horizontal(|ui| {
+                                        let (tag_bg, tag_fg) = match cand.mode {
+                                            DeployMode::NativeModsFolder => (
+                                                STATUS_GREEN.linear_multiply(0.16),
+                                                STATUS_GREEN,
+                                            ),
+                                            DeployMode::GameRootProxy => {
+                                                (ACCENT_CYAN.linear_multiply(0.16), ACCENT_CYAN)
+                                            }
+                                        };
+                                        render_pill_badge(ui, &cand.label, tag_bg, tag_fg);
+                                        if cand.has_existing_mod {
+                                            render_pill_badge(
+                                                ui,
+                                                "已配置",
+                                                ACCENT_GOLD.linear_multiply(0.18),
+                                                ACCENT_GOLD,
+                                            );
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(cand_str.as_ref())
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if is_current {
+                                                    render_pill_badge(
+                                                        ui,
+                                                        "当前使用",
+                                                        ACCENT_ROSE.linear_multiply(0.18),
+                                                        ACCENT_ROSE,
+                                                    );
+                                                } else if ui
+                                                    .add_sized(
+                                                        [64.0, 24.0],
+                                                        egui::Button::new(
+                                                            RichText::new("选用").size(12.0),
+                                                        )
+                                                        .rounding(Rounding::same(6.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    choose_target =
+                                                        Some((cand.path.clone(), cand.mode));
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+
+                        if let Some((path, mode)) = choose_target {
+                            self.apply_selected_target_dir(path, Some(mode));
+                        }
+                    }
 
                     ui.add_space(14.0);
 
@@ -2448,6 +3105,7 @@ impl RadioManagerApp {
                         .rounding(Rounding::same(9.0))
                         .inner_margin(Margin::same(14.0))
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 8.0;
 
                             ui.horizontal_wrapped(|ui| {
@@ -2804,7 +3462,7 @@ impl eframe::App for RadioManagerApp {
 
                 match self.active_tab {
                     ActiveTab::Stations => self.render_stations_tab(ctx, ui),
-                    ActiveTab::GlobalAndControls => self.render_global_tab(ui),
+                    ActiveTab::GlobalAndControls => self.render_global_tab(ctx, ui),
                     ActiveTab::Deploy => self.render_deploy_tab(ui),
                 }
             });
@@ -2842,13 +3500,6 @@ mod tests {
             compute_slot_badges(&stations),
             vec![Some((1, 1)), None, Some((1, 2)), Some((2, 1)), Some((2, 2)),]
         );
-    }
-
-    #[test]
-    fn test_parse_and_format_key_list_trims_and_ignores_empty_entries() {
-        let parsed = parse_key_list(" Ctrl+] , , MediaNext ,  ");
-        assert_eq!(parsed, vec!["Ctrl+]", "MediaNext"]);
-        assert_eq!(format_key_list(&parsed), "Ctrl+], MediaNext");
     }
 
     #[test]
@@ -2901,5 +3552,112 @@ mod tests {
 
         assert_eq!(prefer_relative_to(inside, &[base]), "Radio/cover.png");
         assert_eq!(prefer_relative_to(outside, &[base]), r"C:\Music\cover.png");
+    }
+
+    #[test]
+    fn test_live_gamepad_capture_accumulates_multi_button_chord_and_commits_on_release() {
+        use input_mapper::pad_bits;
+
+        let mut session = CaptureSession {
+            target: CaptureTarget::Gamepad(0),
+            armed: false,
+            peak_pad_mask: 0,
+            peak_key_vks: Vec::new(),
+        };
+        // Still holding previous button at click time -> wait until released to arm.
+        assert_eq!(
+            advance_pad_capture(&mut session, pad_bits::A, false),
+            CaptureStep::Pending
+        );
+        assert!(!session.armed);
+        assert_eq!(
+            advance_pad_capture(&mut session, 0, false),
+            CaptureStep::Pending
+        );
+        assert!(session.armed);
+
+        // Press DpadLeft, add B, add Y, then release partially and fully -> commits 3-button peak!
+        assert_eq!(
+            advance_pad_capture(&mut session, pad_bits::DPAD_LEFT, false),
+            CaptureStep::Pending
+        );
+        assert_eq!(
+            advance_pad_capture(&mut session, pad_bits::DPAD_LEFT | pad_bits::B, false),
+            CaptureStep::Pending
+        );
+        assert_eq!(
+            advance_pad_capture(
+                &mut session,
+                pad_bits::DPAD_LEFT | pad_bits::B | pad_bits::Y,
+                false
+            ),
+            CaptureStep::Pending
+        );
+        assert_eq!(
+            advance_pad_capture(&mut session, pad_bits::DPAD_LEFT, false),
+            CaptureStep::Pending
+        );
+        assert_eq!(
+            advance_pad_capture(&mut session, 0, false),
+            CaptureStep::Committed("DpadLeft+B+Y".to_owned())
+        );
+
+        // Esc cancels cleanly.
+        let mut cancel_session = CaptureSession {
+            target: CaptureTarget::Gamepad(1),
+            armed: true,
+            peak_pad_mask: pad_bits::DPAD_LEFT,
+            peak_key_vks: Vec::new(),
+        };
+        assert_eq!(
+            advance_pad_capture(&mut cancel_session, pad_bits::DPAD_LEFT, true),
+            CaptureStep::Cancelled
+        );
+    }
+
+    #[test]
+    fn test_live_keyboard_capture_commits_modifier_plus_key_and_media_key() {
+        const VK_CONTROL: u16 = 0x11;
+        const VK_SHIFT: u16 = 0x10;
+        const VK_L: u16 = 0x4C;
+        const VK_MEDIA_NEXT: u16 = 0xB0;
+
+        let mut session = CaptureSession {
+            target: CaptureTarget::KeyboardAdd(3),
+            armed: true,
+            peak_pad_mask: 0,
+            peak_key_vks: Vec::new(),
+        };
+        // Holding only modifiers waits for main key.
+        assert_eq!(
+            advance_key_capture(&mut session, &[VK_CONTROL, VK_SHIFT], false),
+            CaptureStep::Pending
+        );
+        // Adding L captures the full chord.
+        assert_eq!(
+            advance_key_capture(&mut session, &[VK_CONTROL, VK_SHIFT, VK_L], false),
+            CaptureStep::Pending
+        );
+        // Releasing L (even while Ctrl still held) commits Ctrl+Shift+L cleanly.
+        assert_eq!(
+            advance_key_capture(&mut session, &[VK_CONTROL], false),
+            CaptureStep::Committed("Ctrl+Shift+L".to_owned())
+        );
+
+        // Single media key press & release commits MediaNext.
+        let mut media_session = CaptureSession {
+            target: CaptureTarget::KeyboardAdd(0),
+            armed: true,
+            peak_pad_mask: 0,
+            peak_key_vks: Vec::new(),
+        };
+        assert_eq!(
+            advance_key_capture(&mut media_session, &[VK_MEDIA_NEXT], false),
+            CaptureStep::Pending
+        );
+        assert_eq!(
+            advance_key_capture(&mut media_session, &[], false),
+            CaptureStep::Committed("MediaNext".to_owned())
+        );
     }
 }

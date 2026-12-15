@@ -2138,6 +2138,7 @@ name = "radio-manager"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "input-mapper",
  "radio-core",
  "rfd",
  "serde",

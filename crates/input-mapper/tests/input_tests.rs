@@ -263,3 +263,42 @@ fn test_focus_policy_spawn_with_focus_works() {
     runner.stop();
     assert!(!running.load(Ordering::Relaxed));
 }
+
+#[test]
+fn test_format_pad_mask_and_key_chord_round_trip_with_input_bindings() {
+    use input_mapper::{format_key_chord, format_pad_mask, BINDABLE_VKS};
+
+    let mask2 = pad_bits::DPAD_LEFT | pad_bits::B;
+    assert_eq!(format_pad_mask(mask2), "DpadLeft+B");
+    let mask3 = pad_bits::DPAD_LEFT | pad_bits::B | pad_bits::Y;
+    assert_eq!(format_pad_mask(mask3), "DpadLeft+B+Y");
+
+    let cfg = ControlsConfig {
+        next_track_pad: format_pad_mask(mask2),
+        next_bank_pad: format_pad_mask(mask3),
+        next_track_key: vec![
+            format_key_chord(&[VK_OEM_6, VK_CONTROL]).expect("ctrl+]"),
+            format_key_chord(&[0xB0]).expect("media next"),
+        ],
+        ..ControlsConfig::default()
+    };
+    let parsed = InputBindings::from_config(&cfg);
+    assert!(parsed.has_pad_chord(mask2));
+    assert!(parsed.has_pad_chord(mask3));
+    assert!(parsed.has_key_chord(&[VK_CONTROL, VK_OEM_6]));
+    assert!(parsed.has_key_chord(&[0xB0]));
+
+    // Every bindable VK must format to a canonical token recognized by InputBindings.
+    for &vk in BINDABLE_VKS {
+        let formatted = format_key_chord(&[vk]).expect("vk must format");
+        let single_cfg = ControlsConfig {
+            toggle_master_key: vec![formatted.clone()],
+            ..ControlsConfig::default()
+        };
+        let b = InputBindings::from_config(&single_cfg);
+        assert!(
+            b.has_key_chord(&[vk]),
+            "VK 0x{vk:02X} formatted as '{formatted}' must round-trip cleanly"
+        );
+    }
+}

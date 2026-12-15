@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use radio_manager::deploy::{
     deploy_mod_dll, detect_initial_target_dir_with, inspect_target_dir, install_or_update_mod,
-    load_manager_prefs_from, save_manager_prefs_to, sha256_bytes, sha256_file, uninstall_mod,
-    DeployMode, ManagerPrefs,
+    load_manager_prefs_from, save_manager_prefs_to, scan_candidate_target_dirs_in, sha256_bytes,
+    sha256_file, uninstall_mod, DeployMode, ManagerPrefs,
 };
 
 struct TempDir {
@@ -352,4 +352,29 @@ fn test_deploy_game_root_proxy_rejects_dir_without_game_exe() {
         fs::read(bad_dir.join("libHttpClient.GDK.dll")).expect("read untouched"),
         b"UNTOUCHED"
     );
+}
+
+#[test]
+fn test_generic_scanner_finds_launcher_mods_and_game_root_without_hardcoded_paths() {
+    let dir = TempDir::new("generic_scan");
+    let fake_drive = dir.path().join("FakeDrive");
+    let game_root = fake_drive.join("MyGames").join("GTA6_Build");
+    let launcher_mods = fake_drive
+        .join("MyGames")
+        .join("VodkaLauncher")
+        .join("mods");
+    let unrelated_mods = fake_drive.join("RandomApp").join("mods");
+    for p in [&game_root, &launcher_mods, &unrelated_mods] {
+        fs::create_dir_all(p).expect("mkdir");
+    }
+    fs::write(game_root.join("game_scarlett_master.exe"), b"EXE").expect("write exe");
+    fs::write(launcher_mods.join("custom_radio.toml"), b"enabled = true\n").expect("write cfg");
+
+    let found = scan_candidate_target_dirs_in(&[fake_drive]);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].path, launcher_mods);
+    assert_eq!(found[0].mode, DeployMode::NativeModsFolder);
+    assert!(found[0].has_existing_mod);
+    assert_eq!(found[1].path, game_root);
+    assert_eq!(found[1].mode, DeployMode::GameRootProxy);
 }
