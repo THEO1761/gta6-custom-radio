@@ -36,6 +36,19 @@ const RESOLVE_TTDB_WRAP_CALL_OFFSET: usize = 0x7B;
 const SCALEFORM_LOADER_TEX_MGR_OFFSET: usize = 0x18;
 const SCALEFORM_MOVIE_ID_OFFSET: usize = 0x10;
 const INVALID_TXD_SLOT: u32 = 0x003F_FFFF;
+const UI_TTDB_REQ_STATE_OFFSET: usize = 0x10;
+const UI_TTDB_REQ_HASH_OFFSET: usize = 0x18;
+const UI_TTDB_REQ_STATE_UNLOADED: u32 = 0;
+const UI_TTDB_REQ_STATE_LOADING: u32 = 1;
+const UI_TTDB_REQ_STATE_READY: u32 = 2;
+
+/// Native RAGE 9 Scaleform rich-text opening tag selecting GTA VI's condensed `$font7` typeface
+/// for Latin/digit runs inside CJK radio HUD strings (identical to stock Chinese GXT2 entries such
+/// as `"非洲乐行~fo|FontName=$font7~FM~fo~"` and `"~fo|FontName=$font7~V~fo~摇滚"`).
+pub const NATIVE_LATIN_FONT_OPEN: &str = "~fo|FontName=$font7~";
+
+/// Native RAGE 9 Scaleform rich-text closing tag restoring the surrounding font after `$font7`.
+pub const NATIVE_LATIN_FONT_CLOSE: &str = "~fo~";
 
 /// `DXGI_FORMAT_R8G8B8A8_UNORM` (`28` / `0x1C`), matching RAGE 9's downloaded UI RGBA8 textures
 /// (`0x0249BFFD` in v1.0.2.1) and [`CoverImage::rgba`] byte order.
@@ -223,6 +236,73 @@ pub const SIG_DEFERRED_RELEASE_GRC_TEXTURE: Signature = Signature {
     known_rva_v1021: 0x00BF_B010,
 };
 
+/// Verified clean-room `.text` signature for `uiTtdbTextureRequest::StartLoad` (`0x01969970` in
+/// v1.0.2.1, `vtable[+0x18]` of `0x1461AE070`), which checks `TtdbLookup([this+0x18])` and sets
+/// `[this+0x10] = 1` (`LOADING`) or `3` (`FAILED`).
+pub const SIG_UI_TTDB_START_LOAD: Signature = Signature {
+    bytes: &[
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x49, 0x18, 0xE8, 0x00, 0x00,
+        0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x1B, 0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x00, 0x00, 0x00,
+        0x00, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF1, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xE9,
+        0x00, 0x00, 0x00, 0x00,
+    ],
+    mask: b"xxxxxxxxxxxxx????xxxxxxxxxx????xxxxxxxxxxxxxx????",
+    known_rva_v1021: 0x0196_9970,
+};
+
+/// Verified clean-room `.text` signature for `uiTtdbTextureRequest::PollLoad` (`0x0031F9F0` in
+/// v1.0.2.1, `vtable[+0x20]` of `0x1461AE070`), which polls TTDB residency and sets `[this+0x10] = 2`
+/// (`READY`) so Scaleform proceeds to `ResolveTtdbTexture`.
+pub const SIG_UI_TTDB_POLL_LOAD: Signature = Signature {
+    bytes: &[
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x49, 0x18, 0x48,
+        0x8D, 0x54, 0x24, 0x2C, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x80, 0xE8, 0x00, 0x00, 0x00, 0x00,
+        0x84, 0xC0, 0x74, 0x29, 0x48, 0x8D, 0x7C, 0x24, 0x2C, 0x8B, 0x0F, 0xE8, 0x00, 0x00, 0x00,
+        0x00, 0x48, 0x89, 0xF9, 0x89, 0xC3, 0xE8, 0x00, 0x00, 0x00, 0x00,
+    ],
+    mask: b"xxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxx????xxxxxx????",
+    known_rva_v1021: 0x0031_F9F0,
+};
+
+/// Verified clean-room `.text` signature for `uiTtdbTextureRequest::Release` (`0x022F0AF0` in
+/// v1.0.2.1, `vtable[+0x30]` of `0x1461AE070`), which unpins the TTDB hash and resets `[this+0x10] = 0`.
+pub const SIG_UI_TTDB_RELEASE: Signature = Signature {
+    bytes: &[
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x49, 0x18, 0xE8, 0x00, 0x00,
+        0x00, 0x00, 0x48, 0x89, 0xF1, 0x31, 0xD2, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xE9, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    mask: b"xxxxxxxxxxxxx????xxxxxxxxxxx????",
+    known_rva_v1021: 0x022F_0AF0,
+};
+
+/// Verified clean-room `.text` signature for `GetTtdbDimensions` (`0x015BE960` in v1.0.2.1),
+/// which writes `(width_f32, height_f32)` for UI image layout (`0x015BE764`).
+pub const SIG_GET_TTDB_DIMENSIONS: Signature = Signature {
+    bytes: &[
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xD2,
+        0x74, 0x55, 0x48, 0x89, 0xCE, 0x48, 0x89, 0xD1, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85,
+        0xC0, 0x74, 0x45, 0x0F, 0xB7, 0x50, 0x06, 0x48, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0xC1,
+        0xE2, 0x04, 0x44, 0x8B, 0x44, 0x11, 0x0C, 0x0F, 0xB6, 0x4C, 0x11, 0x0E, 0x44, 0x38, 0xC1,
+        0x44, 0x0F, 0x42, 0xC1,
+    ],
+    mask: b"xxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxx????xxxxxxxxxxxxxxxxxxxx",
+    known_rva_v1021: 0x015B_E960,
+};
+
+/// Verified clean-room `.text` signature for `TtdbLookup` (`0x04F66960` in v1.0.2.1),
+/// used by UI data-model setters (`0x013FA460`), batch validators (`0x044F14C0`), and existence checks.
+pub const SIG_TTDB_LOOKUP: Signature = Signature {
+    bytes: &[
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48,
+        0x89, 0xCE, 0x48, 0x8B, 0x00, 0x83, 0xB8, 0x20, 0x0B, 0x00, 0x00, 0x00, 0x75, 0x1E, 0xE8,
+        0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF1, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC6,
+        0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3,
+    ],
+    mask: b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxx????xxxx????xxxxxxxxx",
+    known_rva_v1021: 0x04F6_6960,
+};
+
 #[repr(C, align(16))]
 struct GrcTextureDataParams {
     linear_pixels: *const u8,
@@ -267,6 +347,14 @@ type CreateGrcTextureFn = unsafe extern "C" fn(
     *mut c_void,
 ) -> *mut c_void;
 type DeferredReleaseGrcTextureFn = unsafe extern "C" fn(*mut c_void);
+type UiTtdbReqFn = unsafe extern "C" fn(*mut u8);
+type GetTtdbDimensionsFn = unsafe extern "C" fn(*mut [f32; 2], u64);
+type TtdbLookupFn = unsafe extern "C" fn(u64) -> *const c_void;
+
+#[repr(C, align(16))]
+struct DummyTtdbEntry([u64; 8]);
+
+static DUMMY_TTDB_ENTRY: DummyTtdbEntry = DummyTtdbEntry([0; 8]);
 
 /// Builds the rotating 64-bit custom cover TTDB hash for `slot` (`0..2`) and non-zero `cover_gen`.
 pub fn custom_cover_ttdb_hash(slot: usize, cover_gen: u64) -> Option<u64> {
@@ -581,6 +669,197 @@ pub fn format_artist_with_banner(artist: &str, banner: Option<(&str, u64)>, now_
 }
 
 #[inline]
+fn is_latin_font_core(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '\u{00C0}'..='\u{00FF}' if c != '\u{00D7}' && c != '\u{00F7}')
+}
+
+#[inline]
+fn is_latin_font_joiner(c: char) -> bool {
+    matches!(c, ' '..='~' if c != '~') || c == '\u{00A0}'
+}
+
+#[inline]
+fn is_trim_boundary_lead(c: char) -> bool {
+    matches!(c, ' ' | '\u{00A0}' | ',' | ';' | ':' | ']' | ')' | '}')
+}
+
+#[inline]
+fn is_trim_boundary_trail(c: char) -> bool {
+    matches!(c, ' ' | '\u{00A0}' | ',' | ';' | ':' | '[' | '(' | '{')
+}
+
+fn trim_latin_span_bounds(run: &str) -> (usize, usize) {
+    let mut start = 0usize;
+    let mut end = run.len();
+    loop {
+        let prev = (start, end);
+        while start < end {
+            let Some(c) = run[start..end].chars().next() else {
+                break;
+            };
+            let drop_unmatched_open = match c {
+                '(' => !run[start + 1..end].contains(')'),
+                '[' => !run[start + 1..end].contains(']'),
+                '{' => !run[start + 1..end].contains('}'),
+                _ => false,
+            };
+            if is_trim_boundary_lead(c) || drop_unmatched_open {
+                start += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while end > start {
+            let Some(c) = run[start..end].chars().next_back() else {
+                break;
+            };
+            let char_len = c.len_utf8();
+            let drop_unmatched_close = match c {
+                ')' => !run[start..end - char_len].contains('('),
+                ']' => !run[start..end - char_len].contains('['),
+                '}' => !run[start..end - char_len].contains('{'),
+                _ => false,
+            };
+            if is_trim_boundary_trail(c) || drop_unmatched_close {
+                end -= char_len;
+            } else {
+                break;
+            }
+        }
+        if (start, end) == prev {
+            break;
+        }
+    }
+    (start, end)
+}
+
+fn collect_font_segments(clean: &str) -> Vec<(bool, &str)> {
+    let mut segments: Vec<(bool, &str)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < clean.len() {
+        let ch = clean[idx..].chars().next().unwrap();
+        if is_latin_font_core(ch) || is_latin_font_joiner(ch) {
+            let run_start = idx;
+            let mut has_core = false;
+            while idx < clean.len() {
+                let c = clean[idx..].chars().next().unwrap();
+                if is_latin_font_core(c) {
+                    has_core = true;
+                    idx += c.len_utf8();
+                } else if is_latin_font_joiner(c) {
+                    idx += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let run = &clean[run_start..idx];
+            if !has_core {
+                segments.push((false, run));
+            } else {
+                let (w_start, w_end) = trim_latin_span_bounds(run);
+                if w_start > 0 {
+                    segments.push((false, &run[..w_start]));
+                }
+                if w_end > w_start && run[w_start..w_end].chars().any(is_latin_font_core) {
+                    segments.push((true, &run[w_start..w_end]));
+                } else if w_end > w_start {
+                    segments.push((false, &run[w_start..w_end]));
+                }
+                if w_end < run.len() {
+                    segments.push((false, &run[w_end..]));
+                }
+            }
+        } else {
+            let plain_start = idx;
+            while idx < clean.len() {
+                let c = clean[idx..].chars().next().unwrap();
+                if is_latin_font_core(c) || is_latin_font_joiner(c) {
+                    break;
+                }
+                idx += c.len_utf8();
+            }
+            segments.push((false, &clean[plain_start..idx]));
+        }
+    }
+    segments
+}
+
+/// Wraps Latin/digit runs inside CJK radio HUD text in GTA VI's native condensed `$font7` markup
+/// (`~fo|FontName=$font7~...~fo~`), matching stock Chinese GXT2 typography while keeping CJK runs
+/// in the native Chinese font.
+///
+/// When `cjk_supported == false` (non-CJK game builds where `$font7` is already the default radio
+/// bar typeface), or when the input already contains RAGE `~fo|` / `~fg~` font tags, returns the
+/// string unchanged.
+pub fn apply_native_latin_font_tags(text: &str, cjk_supported: bool) -> String {
+    format_hud_field_bounded(text, cjk_supported, usize::MAX)
+}
+
+/// Applies [`apply_native_latin_font_tags`] while guaranteeing that the output fits within
+/// `max_bytes` UTF-8 bytes and never leaves an unclosed or truncated `~fo|FontName=$font7~` tag.
+pub fn format_hud_field_bounded(text: &str, cjk_supported: bool, max_bytes: usize) -> String {
+    if text.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    if !cjk_supported || text.contains("~fo|") || text.contains("~fg~") {
+        let mut end = text.len().min(max_bytes);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_owned();
+    }
+
+    // Prevent stray literal `~` in user track metadata from opening malformed Scaleform tags.
+    let escaped = if text.contains('~') {
+        Some(text.replace('~', "-"))
+    } else {
+        None
+    };
+    let source = escaped.as_deref().unwrap_or(text);
+    let segments = collect_font_segments(source);
+    let tag_overhead = NATIVE_LATIN_FONT_OPEN.len() + NATIVE_LATIN_FONT_CLOSE.len();
+
+    let mut out = String::with_capacity(source.len().min(max_bytes));
+    for (is_latin, seg) in segments {
+        if out.len() >= max_bytes {
+            break;
+        }
+        if !is_latin {
+            for c in seg.chars() {
+                if out.len().saturating_add(c.len_utf8()) > max_bytes {
+                    return out;
+                }
+                out.push(c);
+            }
+        } else {
+            let Some(first) = seg.chars().next() else {
+                continue;
+            };
+            let min_needed = tag_overhead.saturating_add(first.len_utf8());
+            if max_bytes.saturating_sub(out.len()) < min_needed {
+                break;
+            }
+            out.push_str(NATIVE_LATIN_FONT_OPEN);
+            let content_limit = max_bytes - NATIVE_LATIN_FONT_CLOSE.len();
+            let mut truncated = false;
+            for c in seg.chars() {
+                if out.len().saturating_add(c.len_utf8()) > content_limit {
+                    truncated = true;
+                    break;
+                }
+                out.push(c);
+            }
+            out.push_str(NATIVE_LATIN_FONT_CLOSE);
+            if truncated {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[inline]
 fn resolve_e8_call_target_rva(call_rva: u32, bytes: &[u8]) -> Option<u32> {
     if bytes.len() < 5 || bytes[0] != 0xE8 {
         return None;
@@ -687,6 +966,8 @@ struct SlotRingBuffers {
     artist_plain: Utf8RingField,
     artist_banner: Utf8RingField,
     cover_gen: AtomicU64,
+    /// Packed `(width & 0xFFFF) | ((height & 0xFFFF) << 16)` for lock-free `GetTtdbDimensions`.
+    cover_dims: AtomicU32,
 }
 
 impl SlotRingBuffers {
@@ -699,6 +980,7 @@ impl SlotRingBuffers {
             artist_plain: Utf8RingField::new(),
             artist_banner: Utf8RingField::new(),
             cover_gen: AtomicU64::new(0),
+            cover_dims: AtomicU32::new(0),
         }
     }
 }
@@ -753,6 +1035,7 @@ impl CoverGpuState {
 static HUD_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HUD_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static COVER_BRIDGE_READY: AtomicBool = AtomicBool::new(false);
+static COVER_TTDB_LOADER_READY: AtomicBool = AtomicBool::new(false);
 static HUD_DETOUR_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOCALISED_STRING_GET: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOCALISED_STRING_RESOLVE: AtomicUsize = AtomicUsize::new(0);
@@ -764,6 +1047,11 @@ static ORIG_TRACK_ARTIST_HASH_INNER: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_STATION_UI_INFO: AtomicUsize = AtomicUsize::new(0);
 static ORIG_RESOLVE_TTDB_TEXTURE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_DOES_TTDB_EXIST: AtomicUsize = AtomicUsize::new(0);
+static ORIG_UI_TTDB_START_LOAD: AtomicUsize = AtomicUsize::new(0);
+static ORIG_UI_TTDB_POLL_LOAD: AtomicUsize = AtomicUsize::new(0);
+static ORIG_UI_TTDB_RELEASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_TTDB_DIMENSIONS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TTDB_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 static FN_WRAP_GRC_TEXTURE_FOR_SCALEFORM: AtomicUsize = AtomicUsize::new(0);
 static FN_INIT_GRC_TEXTURE_DESC: AtomicUsize = AtomicUsize::new(0);
 static FN_CREATE_GRC_TEXTURE: AtomicUsize = AtomicUsize::new(0);
@@ -781,6 +1069,10 @@ static TRACK_HASH_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 static TRACK_INNER_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 static STATION_UI_INFO_HITS: AtomicU64 = AtomicU64::new(0);
 static STATION_TEXT_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
+static COVER_LOOKUP_HITS: AtomicU64 = AtomicU64::new(0);
+static COVER_LOADER_START_HITS: AtomicU64 = AtomicU64::new(0);
+static COVER_LOADER_READY_HITS: AtomicU64 = AtomicU64::new(0);
+static COVER_DIM_HITS: AtomicU64 = AtomicU64::new(0);
 static COVER_RESOLVE_HITS: AtomicU64 = AtomicU64::new(0);
 static COVER_UPLOAD_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -800,6 +1092,10 @@ pub struct HudOverrideHits {
     pub track_outer_hits: u64,
     pub station_ui_info_hits: u64,
     pub station_text_hits: u64,
+    pub cover_lookup_hits: u64,
+    pub cover_loader_start_hits: u64,
+    pub cover_loader_ready_hits: u64,
+    pub cover_dim_hits: u64,
     pub cover_resolve_hits: u64,
     pub cover_upload_count: u64,
 }
@@ -834,6 +1130,11 @@ pub struct HudMetadataHook {
     station_ui_info_target: Option<usize>,
     resolve_ttdb_target: Option<usize>,
     does_ttdb_exist_target: Option<usize>,
+    ui_ttdb_start_target: Option<usize>,
+    ui_ttdb_poll_target: Option<usize>,
+    ui_ttdb_release_target: Option<usize>,
+    get_ttdb_dims_target: Option<usize>,
+    ttdb_lookup_target: Option<usize>,
     text_by_hash_locked_addr: Option<usize>,
 }
 
@@ -974,6 +1275,47 @@ impl HudMetadataHook {
         .ok()
         .and_then(|m| module.base.checked_add(m.rva as usize));
 
+        let ui_ttdb_start_target = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_UI_TTDB_START_LOAD,
+            "SIG_UI_TTDB_START_LOAD",
+        )
+        .ok()
+        .and_then(|m| module.base.checked_add(m.rva as usize));
+
+        let ui_ttdb_poll_target = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_UI_TTDB_POLL_LOAD,
+            "SIG_UI_TTDB_POLL_LOAD",
+        )
+        .ok()
+        .and_then(|m| module.base.checked_add(m.rva as usize));
+
+        let ui_ttdb_release_target = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_UI_TTDB_RELEASE,
+            "SIG_UI_TTDB_RELEASE",
+        )
+        .ok()
+        .and_then(|m| module.base.checked_add(m.rva as usize));
+
+        let get_ttdb_dims_target = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_GET_TTDB_DIMENSIONS,
+            "SIG_GET_TTDB_DIMENSIONS",
+        )
+        .ok()
+        .and_then(|m| module.base.checked_add(m.rva as usize));
+
+        let ttdb_lookup_target =
+            find_unique_in_spans(&spans, module.base, &SIG_TTDB_LOOKUP, "SIG_TTDB_LOOKUP")
+                .ok()
+                .and_then(|m| module.base.checked_add(m.rva as usize));
+
         if HUD_HOOK_INSTALLED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -1079,6 +1421,62 @@ impl HudMetadataHook {
         } else {
             None
         };
+        let mut installed_ui_ttdb_start = if installed_resolve_ttdb.is_some() {
+            try_create_optional_hook(
+                ui_ttdb_start_target,
+                detour_ui_ttdb_start_load as *const () as *mut c_void,
+                &ORIG_UI_TTDB_START_LOAD,
+                &mut installed_targets,
+            )
+        } else {
+            None
+        };
+        let mut installed_ui_ttdb_poll = if installed_resolve_ttdb.is_some() {
+            try_create_optional_hook(
+                ui_ttdb_poll_target,
+                detour_ui_ttdb_poll_load as *const () as *mut c_void,
+                &ORIG_UI_TTDB_POLL_LOAD,
+                &mut installed_targets,
+            )
+        } else {
+            None
+        };
+        let mut installed_ui_ttdb_release = if installed_resolve_ttdb.is_some() {
+            try_create_optional_hook(
+                ui_ttdb_release_target,
+                detour_ui_ttdb_release as *const () as *mut c_void,
+                &ORIG_UI_TTDB_RELEASE,
+                &mut installed_targets,
+            )
+        } else {
+            None
+        };
+        let mut installed_get_ttdb_dims = if installed_resolve_ttdb.is_some() {
+            try_create_optional_hook(
+                get_ttdb_dims_target,
+                detour_get_ttdb_dimensions as *const () as *mut c_void,
+                &ORIG_GET_TTDB_DIMENSIONS,
+                &mut installed_targets,
+            )
+        } else {
+            None
+        };
+        // Only hook `TtdbLookup` when all three `uiTtdbTextureRequest` detours are present so
+        // `StartLoad` never passes a synthetic custom hash into `PinTtdbHash`.
+        let loader_group_created = installed_ui_ttdb_start.is_some()
+            && installed_ui_ttdb_poll.is_some()
+            && installed_ui_ttdb_release.is_some();
+        let mut installed_ttdb_lookup = if installed_resolve_ttdb.is_some() && loader_group_created
+        {
+            try_create_optional_hook(
+                ttdb_lookup_target,
+                detour_ttdb_lookup as *const () as *mut c_void,
+                &ORIG_TTDB_LOOKUP,
+                &mut installed_targets,
+            )
+        } else {
+            None
+        };
 
         HUD_HOOK_ACTIVE.store(true, Ordering::Release);
 
@@ -1097,9 +1495,20 @@ impl HudMetadataHook {
         try_enable_optional_hook(&mut installed_station_ui, &ORIG_GET_STATION_UI_INFO);
         try_enable_optional_hook(&mut installed_resolve_ttdb, &ORIG_RESOLVE_TTDB_TEXTURE);
         try_enable_optional_hook(&mut installed_does_ttdb_exist, &ORIG_DOES_TTDB_EXIST);
+        try_enable_optional_hook(&mut installed_ui_ttdb_start, &ORIG_UI_TTDB_START_LOAD);
+        try_enable_optional_hook(&mut installed_ui_ttdb_poll, &ORIG_UI_TTDB_POLL_LOAD);
+        try_enable_optional_hook(&mut installed_ui_ttdb_release, &ORIG_UI_TTDB_RELEASE);
+        try_enable_optional_hook(&mut installed_get_ttdb_dims, &ORIG_GET_TTDB_DIMENSIONS);
+        try_enable_optional_hook(&mut installed_ttdb_lookup, &ORIG_TTDB_LOOKUP);
 
+        let loader_group_enabled = installed_ui_ttdb_start.is_some()
+            && installed_ui_ttdb_poll.is_some()
+            && installed_ui_ttdb_release.is_some();
         if installed_resolve_ttdb.is_some() && cover_helpers_ready {
             COVER_BRIDGE_READY.store(true, Ordering::Release);
+            if loader_group_enabled {
+                COVER_TTDB_LOADER_READY.store(true, Ordering::Release);
+            }
         }
 
         Ok(Self {
@@ -1113,6 +1522,11 @@ impl HudMetadataHook {
             station_ui_info_target: installed_station_ui,
             resolve_ttdb_target: installed_resolve_ttdb,
             does_ttdb_exist_target: installed_does_ttdb_exist,
+            ui_ttdb_start_target: installed_ui_ttdb_start,
+            ui_ttdb_poll_target: installed_ui_ttdb_poll,
+            ui_ttdb_release_target: installed_ui_ttdb_release,
+            get_ttdb_dims_target: installed_get_ttdb_dims,
+            ttdb_lookup_target: installed_ttdb_lookup,
             text_by_hash_locked_addr,
         })
     }
@@ -1125,6 +1539,25 @@ impl HudMetadataHook {
     /// Returns whether the `DoesTtdbTextureExist` (`0x044F7000`) detour is active.
     pub fn has_does_ttdb_exist_hook(&self) -> bool {
         self.does_ttdb_exist_target.is_some()
+    }
+
+    /// Returns whether all three `uiTtdbTextureRequest` lifecycle detours (`StartLoad`, `PollLoad`,
+    /// `Release`) are active.
+    pub fn has_ttdb_loader_hooks(&self) -> bool {
+        self.ui_ttdb_start_target.is_some()
+            && self.ui_ttdb_poll_target.is_some()
+            && self.ui_ttdb_release_target.is_some()
+            && COVER_TTDB_LOADER_READY.load(Ordering::Acquire)
+    }
+
+    /// Returns whether the `GetTtdbDimensions` (`0x015BE960`) UI layout detour is active.
+    pub fn has_ttdb_dimensions_hook(&self) -> bool {
+        self.get_ttdb_dims_target.is_some()
+    }
+
+    /// Returns whether the `TtdbLookup` (`0x04F66960`) UI existence-check detour is active.
+    pub fn has_ttdb_lookup_hook(&self) -> bool {
+        self.ttdb_lookup_target.is_some() && COVER_TTDB_LOADER_READY.load(Ordering::Acquire)
     }
 
     /// Returns whether the `GetStationUiInfo` (`0x04C07E20`) detour is active.
@@ -1211,6 +1644,10 @@ impl HudMetadataHook {
             track_outer_hits: TRACK_HASH_OVERRIDE_HITS.load(Ordering::Relaxed),
             station_ui_info_hits: STATION_UI_INFO_HITS.load(Ordering::Relaxed),
             station_text_hits: STATION_TEXT_OVERRIDE_HITS.load(Ordering::Relaxed),
+            cover_lookup_hits: COVER_LOOKUP_HITS.load(Ordering::Relaxed),
+            cover_loader_start_hits: COVER_LOADER_START_HITS.load(Ordering::Relaxed),
+            cover_loader_ready_hits: COVER_LOADER_READY_HITS.load(Ordering::Relaxed),
+            cover_dim_hits: COVER_DIM_HITS.load(Ordering::Relaxed),
             cover_resolve_hits: COVER_RESOLVE_HITS.load(Ordering::Relaxed),
             cover_upload_count: COVER_UPLOAD_COUNT.load(Ordering::Relaxed),
         }
@@ -1298,8 +1735,12 @@ impl HudMetadataHook {
             return;
         }
 
+        let packed_dims = (cover.width & 0xFFFF) | ((cover.height & 0xFFFF) << 16);
         let mut guard = lock_cover_stage_state();
         guard.covers[slot] = Some(cover.clone());
+        SLOT_RINGS[slot]
+            .cover_dims
+            .store(packed_dims, Ordering::Release);
         SLOT_RINGS[slot].cover_gen.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1323,7 +1764,7 @@ impl HudMetadataHook {
 
 impl Drop for HudMetadataHook {
     fn drop(&mut self) {
-        let mut targets = Vec::with_capacity(10);
+        let mut targets = Vec::with_capacity(15);
         targets.push(self.localised_target);
         if let Some(addr) = self.resolve_target {
             targets.push(addr);
@@ -1350,6 +1791,21 @@ impl Drop for HudMetadataHook {
             targets.push(addr);
         }
         if let Some(addr) = self.does_ttdb_exist_target {
+            targets.push(addr);
+        }
+        if let Some(addr) = self.ui_ttdb_start_target {
+            targets.push(addr);
+        }
+        if let Some(addr) = self.ui_ttdb_poll_target {
+            targets.push(addr);
+        }
+        if let Some(addr) = self.ui_ttdb_release_target {
+            targets.push(addr);
+        }
+        if let Some(addr) = self.get_ttdb_dims_target {
+            targets.push(addr);
+        }
+        if let Some(addr) = self.ttdb_lookup_target {
             targets.push(addr);
         }
         teardown_hud_hooks(&targets);
@@ -1473,14 +1929,20 @@ fn apply_slot_display(slot: usize, cached: &CachedSlotInput, cjk_supported: bool
         rings.banner_expiry_ms.store(0, Ordering::Release);
     }
 
-    rings.station.write_str(&clean_station);
-    rings.title.write_str(&clean_title);
-    rings.artist_plain.write_str(&clean_artist);
+    let max_payload = FIELD_BUF_BYTES - 1;
+    let formatted_station = format_hud_field_bounded(&clean_station, cjk_supported, max_payload);
+    let formatted_title = format_hud_field_bounded(&clean_title, cjk_supported, max_payload);
+    let formatted_artist = format_hud_field_bounded(&clean_artist, cjk_supported, max_payload);
+
+    rings.station.write_str(&formatted_station);
+    rings.title.write_str(&formatted_title);
+    rings.artist_plain.write_str(&formatted_artist);
 
     if let Some((clean_tag, expiry_ms)) = active_banner {
-        let formatted =
+        let with_banner =
             format_artist_with_banner(&clean_artist, Some((&clean_tag, expiry_ms)), now_ms);
-        rings.artist_banner.write_str(&formatted);
+        let formatted_banner = format_hud_field_bounded(&with_banner, cjk_supported, max_payload);
+        rings.artist_banner.write_str(&formatted_banner);
         rings.banner_expiry_ms.store(expiry_ms, Ordering::Release);
     }
 
@@ -1503,6 +1965,7 @@ fn reset_hud_state() {
         gpu.textures = [(0, 0); MAX_CUSTOM_SLOTS];
     }
     COVER_BRIDGE_READY.store(false, Ordering::Release);
+    COVER_TTDB_LOADER_READY.store(false, Ordering::Release);
     ACTIVE_CUSTOM_SLOT.store(NO_ACTIVE_SLOT, Ordering::Release);
     STATION_UI_NAME_FIELD.store(StationUiNameField::None as u8, Ordering::Release);
     STATION_UI_MODAL_FIELD04.store(0, Ordering::Release);
@@ -1514,6 +1977,10 @@ fn reset_hud_state() {
     TRACK_INNER_OVERRIDE_HITS.store(0, Ordering::Release);
     STATION_UI_INFO_HITS.store(0, Ordering::Release);
     STATION_TEXT_OVERRIDE_HITS.store(0, Ordering::Release);
+    COVER_LOOKUP_HITS.store(0, Ordering::Release);
+    COVER_LOADER_START_HITS.store(0, Ordering::Release);
+    COVER_LOADER_READY_HITS.store(0, Ordering::Release);
+    COVER_DIM_HITS.store(0, Ordering::Release);
     COVER_RESOLVE_HITS.store(0, Ordering::Release);
     COVER_UPLOAD_COUNT.store(0, Ordering::Release);
     for idx in 0..MAX_CUSTOM_SLOTS {
@@ -1525,12 +1992,14 @@ fn reset_hud_state() {
         SLOT_RINGS[idx].banner_expiry_ms.store(0, Ordering::Release);
         SLOT_RINGS[idx].display_gen.store(0, Ordering::Release);
         SLOT_RINGS[idx].cover_gen.store(0, Ordering::Release);
+        SLOT_RINGS[idx].cover_dims.store(0, Ordering::Release);
     }
 }
 
 fn teardown_hud_hooks(targets: &[usize]) {
     HUD_HOOK_ACTIVE.store(false, Ordering::Release);
     COVER_BRIDGE_READY.store(false, Ordering::Release);
+    COVER_TTDB_LOADER_READY.store(false, Ordering::Release);
 
     for &addr in targets {
         unsafe {
@@ -1568,6 +2037,11 @@ fn teardown_hud_hooks(targets: &[usize]) {
         ORIG_GET_STATION_UI_INFO.store(0, Ordering::Release);
         ORIG_RESOLVE_TTDB_TEXTURE.store(0, Ordering::Release);
         ORIG_DOES_TTDB_EXIST.store(0, Ordering::Release);
+        ORIG_UI_TTDB_START_LOAD.store(0, Ordering::Release);
+        ORIG_UI_TTDB_POLL_LOAD.store(0, Ordering::Release);
+        ORIG_UI_TTDB_RELEASE.store(0, Ordering::Release);
+        ORIG_GET_TTDB_DIMENSIONS.store(0, Ordering::Release);
+        ORIG_TTDB_LOOKUP.store(0, Ordering::Release);
         FN_WRAP_GRC_TEXTURE_FOR_SCALEFORM.store(0, Ordering::Release);
         FN_INIT_GRC_TEXTURE_DESC.store(0, Ordering::Release);
         FN_CREATE_GRC_TEXTURE.store(0, Ordering::Release);
@@ -2275,17 +2749,26 @@ fn ensure_slot_cover_texture(slot: usize) -> Option<*mut c_void> {
     Some(new_tex)
 }
 
+#[inline]
+fn custom_cover_hash_ready(hash: u64) -> Option<usize> {
+    let slot = custom_slot_from_cover_hash(hash)?;
+    if SLOT_HASHES[slot].ready.load(Ordering::Acquire)
+        && SLOT_RINGS[slot].cover_gen.load(Ordering::Acquire) > 0
+    {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
 unsafe extern "C" fn detour_does_ttdb_exist(hash: u64) -> u8 {
     let _in_flight = DetourInFlightGuard::enter();
 
-    if HUD_HOOK_ACTIVE.load(Ordering::Acquire) && COVER_BRIDGE_READY.load(Ordering::Acquire) {
-        if let Some(slot) = custom_slot_from_cover_hash(hash) {
-            if SLOT_HASHES[slot].ready.load(Ordering::Acquire)
-                && SLOT_RINGS[slot].cover_gen.load(Ordering::Acquire) > 0
-            {
-                return 1;
-            }
-        }
+    if HUD_HOOK_ACTIVE.load(Ordering::Acquire)
+        && COVER_BRIDGE_READY.load(Ordering::Acquire)
+        && custom_cover_hash_ready(hash).is_some()
+    {
+        return 1;
     }
 
     let orig_addr = ORIG_DOES_TTDB_EXIST.load(Ordering::Acquire);
@@ -2295,6 +2778,156 @@ unsafe extern "C" fn detour_does_ttdb_exist(hash: u64) -> u8 {
     // SAFETY: `orig_addr` is the valid MinHook trampoline for `DoesTtdbTextureExist`.
     let orig: DoesTtdbExistFn = unsafe { core::mem::transmute(orig_addr) };
     unsafe { orig(hash) }
+}
+
+unsafe extern "C" fn detour_ui_ttdb_start_load(req: *mut u8) {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if (req as usize) >= 0x1_0000
+        && HUD_HOOK_ACTIVE.load(Ordering::Acquire)
+        && COVER_BRIDGE_READY.load(Ordering::Acquire)
+    {
+        // SAFETY: `uiTtdbTextureRequest` stores the 64-bit TTDB hash at `+0x18` and its
+        // streaming state (`1 = LOADING`) at `+0x10`; caller `0x14196992D` checks `state == 1`
+        // before immediately invoking `PollLoad` (`vtable[+0x20]`).
+        let hash =
+            unsafe { core::ptr::read_unaligned(req.add(UI_TTDB_REQ_HASH_OFFSET) as *const u64) };
+        if custom_cover_hash_ready(hash).is_some() {
+            unsafe {
+                core::ptr::write_unaligned(
+                    req.add(UI_TTDB_REQ_STATE_OFFSET) as *mut u32,
+                    UI_TTDB_REQ_STATE_LOADING,
+                );
+            }
+            COVER_LOADER_START_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    let orig_addr = ORIG_UI_TTDB_START_LOAD.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return;
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `uiTtdbTextureRequest::StartLoad`.
+    let orig: UiTtdbReqFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(req) }
+}
+
+unsafe extern "C" fn detour_ui_ttdb_poll_load(req: *mut u8) {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if (req as usize) >= 0x1_0000
+        && HUD_HOOK_ACTIVE.load(Ordering::Acquire)
+        && COVER_BRIDGE_READY.load(Ordering::Acquire)
+    {
+        // SAFETY: `uiTtdbTextureRequest` stores the 64-bit TTDB hash at `+0x18` and its
+        // streaming state (`2 = READY`) at `+0x10`.
+        let hash =
+            unsafe { core::ptr::read_unaligned(req.add(UI_TTDB_REQ_HASH_OFFSET) as *const u64) };
+        if custom_cover_hash_ready(hash).is_some() {
+            unsafe {
+                core::ptr::write_unaligned(
+                    req.add(UI_TTDB_REQ_STATE_OFFSET) as *mut u32,
+                    UI_TTDB_REQ_STATE_READY,
+                );
+            }
+            COVER_LOADER_READY_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    let orig_addr = ORIG_UI_TTDB_POLL_LOAD.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return;
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `uiTtdbTextureRequest::PollLoad`.
+    let orig: UiTtdbReqFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(req) }
+}
+
+unsafe extern "C" fn detour_ui_ttdb_release(req: *mut u8) {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if (req as usize) >= 0x1_0000 && HUD_HOOK_ACTIVE.load(Ordering::Acquire) {
+        // SAFETY: Any synthetic custom cover hash must bypass `UnpinTtdbHash` (`0x1419E9F70`) and
+        // simply reset `[req + 0x10] = 0` (`UNLOADED`).
+        let hash =
+            unsafe { core::ptr::read_unaligned(req.add(UI_TTDB_REQ_HASH_OFFSET) as *const u64) };
+        if custom_slot_from_cover_hash(hash).is_some() {
+            unsafe {
+                core::ptr::write_unaligned(
+                    req.add(UI_TTDB_REQ_STATE_OFFSET) as *mut u32,
+                    UI_TTDB_REQ_STATE_UNLOADED,
+                );
+            }
+            return;
+        }
+    }
+
+    let orig_addr = ORIG_UI_TTDB_RELEASE.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return;
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `uiTtdbTextureRequest::Release`.
+    let orig: UiTtdbReqFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(req) }
+}
+
+unsafe extern "C" fn detour_get_ttdb_dimensions(out_wh: *mut [f32; 2], ttdb_hash: u64) {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if (out_wh as usize) >= 0x1_0000
+        && HUD_HOOK_ACTIVE.load(Ordering::Acquire)
+        && COVER_BRIDGE_READY.load(Ordering::Acquire)
+    {
+        if let Some(slot) = custom_cover_hash_ready(ttdb_hash) {
+            let packed = SLOT_RINGS[slot].cover_dims.load(Ordering::Acquire);
+            if packed != 0 {
+                let width = (packed & 0xFFFF) as f32;
+                let height = (packed >> 16) as f32;
+                // SAFETY: `GetTtdbDimensions` receives a caller-owned `[f32; 2]` buffer in `rcx`.
+                unsafe {
+                    core::ptr::write_unaligned(out_wh, [width, height]);
+                }
+                COVER_DIM_HITS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    let orig_addr = ORIG_GET_TTDB_DIMENSIONS.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        if (out_wh as usize) >= 0x1_0000 {
+            unsafe {
+                core::ptr::write_unaligned(out_wh, [0.0, 0.0]);
+            }
+        }
+        return;
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `GetTtdbDimensions`.
+    let orig: GetTtdbDimensionsFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(out_wh, ttdb_hash) }
+}
+
+unsafe extern "C" fn detour_ttdb_lookup(ttdb_hash: u64) -> *const c_void {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if HUD_HOOK_ACTIVE.load(Ordering::Acquire)
+        && COVER_BRIDGE_READY.load(Ordering::Acquire)
+        && COVER_TTDB_LOADER_READY.load(Ordering::Acquire)
+        && custom_cover_hash_ready(ttdb_hash).is_some()
+    {
+        COVER_LOOKUP_HITS.fetch_add(1, Ordering::Relaxed);
+        return (&raw const DUMMY_TTDB_ENTRY).cast::<c_void>();
+    }
+
+    let orig_addr = ORIG_TTDB_LOOKUP.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return core::ptr::null();
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `TtdbLookup`.
+    let orig: TtdbLookupFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(ttdb_hash) }
 }
 
 unsafe extern "C" fn detour_resolve_ttdb_texture(

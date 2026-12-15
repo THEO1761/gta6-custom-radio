@@ -688,6 +688,9 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             let has_text_probe = hud.has_locked_text_lookup();
             let has_cover_bridge = hud.has_cover_bridge();
             let has_does_ttdb = hud.has_does_ttdb_exist_hook();
+            let has_ttdb_loader = hud.has_ttdb_loader_hooks();
+            let has_ttdb_dims = hud.has_ttdb_dimensions_hook();
+            let has_ttdb_lookup = hud.has_ttdb_lookup_hook();
             let cjk_enabled = game_hooks::detect_system_cjk_support();
             let ui_entries = StationTableHook::snapshot_station_ui_entries(activated.mgr_ptr);
             let ui_report = hud.configure_station_ui_entries(&ui_entries);
@@ -695,7 +698,7 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             log_line(
                 LogLevel::Info,
                 &format!(
-                    "installed native HUD metadata hooks (GetString=true, Resolve={has_resolve}, CText_GetByHash={has_ctext}, track_outer={has_track_hashes}, track_inner={has_inner_track}, station_ui={has_station_ui}, cover_bridge={has_cover_bridge}, does_ttdb={has_does_ttdb}, text_probe={has_text_probe}, ui_entries={}, ui_name_field={:?}, modal_f04=0x{:08x}, cjk={cjk_enabled}, {} slot(s) bound)",
+                    "installed native HUD metadata hooks (GetString=true, Resolve={has_resolve}, CText_GetByHash={has_ctext}, track_outer={has_track_hashes}, track_inner={has_inner_track}, station_ui={has_station_ui}, cover_bridge={has_cover_bridge}, does_ttdb={has_does_ttdb}, ttdb_loader={has_ttdb_loader}, ttdb_dims={has_ttdb_dims}, ttdb_lookup={has_ttdb_lookup}, text_probe={has_text_probe}, ui_entries={}, ui_name_field={:?}, modal_f04=0x{:08x}, cjk={cjk_enabled}, {} slot(s) bound)",
                     ui_report.rows.len(),
                     ui_report.detected_name_field,
                     ui_report.modal_field_04,
@@ -807,6 +810,9 @@ pub fn run_mod_runtime(config_path: PathBuf) {
     let mut logged_first_track_outer_hit = false;
     let mut logged_first_station_ui_hit = false;
     let mut logged_first_station_text_hit = false;
+    let mut logged_first_cover_lookup = false;
+    let mut logged_first_cover_loader = false;
+    let mut logged_first_cover_dims = false;
     let mut logged_first_cover_upload = false;
     let mut logged_first_cover_resolve = false;
 
@@ -933,6 +939,38 @@ pub fn run_mod_runtime(config_path: PathBuf) {
                     &format!(
                         "HUD station display-name text override active (hits={})",
                         hits.station_text_hits
+                    ),
+                );
+            }
+            if !logged_first_cover_lookup && hits.cover_lookup_hits > 0 {
+                logged_first_cover_lookup = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "HUD TtdbLookup custom cover gate active (hits={})",
+                        hits.cover_lookup_hits
+                    ),
+                );
+            }
+            if !logged_first_cover_loader
+                && (hits.cover_loader_start_hits > 0 || hits.cover_loader_ready_hits > 0)
+            {
+                logged_first_cover_loader = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "HUD uiTtdbTextureRequest loader active (start={}, ready={})",
+                        hits.cover_loader_start_hits, hits.cover_loader_ready_hits
+                    ),
+                );
+            }
+            if !logged_first_cover_dims && hits.cover_dim_hits > 0 {
+                logged_first_cover_dims = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "HUD GetTtdbDimensions custom cover layout active (hits={})",
+                        hits.cover_dim_hits
                     ),
                 );
             }
@@ -1460,9 +1498,18 @@ mode = "sequential"
             }
         };
 
-        assert_eq!(read_loc(&mut loc_st0), "Night Drive");
-        assert_eq!(read_loc(&mut loc_title0), "First Song");
-        assert_eq!(read_loc(&mut loc_artist0), "Artist A");
+        assert_eq!(
+            read_loc(&mut loc_st0),
+            "~fo|FontName=$font7~Night Drive~fo~"
+        );
+        assert_eq!(
+            read_loc(&mut loc_title0),
+            "~fo|FontName=$font7~First Song~fo~"
+        );
+        assert_eq!(
+            read_loc(&mut loc_artist0),
+            "~fo|FontName=$font7~Artist A~fo~"
+        );
         assert_eq!(ctrl.hud.as_ref().unwrap().cached_cover_generation(0), 1);
         assert_eq!(ctrl.hud.as_ref().unwrap().cached_cover_generation(1), 1);
 
@@ -1510,8 +1557,14 @@ mode = "sequential"
             Some(&stock_skip),
         ));
         assert_eq!(ctrl.last_loaded[0], Some(track0_b));
-        assert_eq!(read_loc(&mut loc_title0), "Second Song");
-        assert_eq!(read_loc(&mut loc_artist0), "Artist B");
+        assert_eq!(
+            read_loc(&mut loc_title0),
+            "~fo|FontName=$font7~Second Song~fo~"
+        );
+        assert_eq!(
+            read_loc(&mut loc_artist0),
+            "~fo|FontName=$font7~Artist B~fo~"
+        );
         assert_eq!(NEXT_CALLS.load(Ordering::SeqCst), 1);
 
         // PauseResume shows [Paused] banner and clears it when resumed.
@@ -1522,7 +1575,10 @@ mode = "sequential"
             &station_hook,
             Some(&stock_skip),
         ));
-        assert_eq!(read_loc(&mut loc_artist0), "[Paused] Artist B");
+        assert_eq!(
+            read_loc(&mut loc_artist0),
+            "~fo|FontName=$font7~[Paused] Artist B~fo~"
+        );
         assert!(!ctrl.dispatch_runtime_action(
             RadioAction::PauseResume,
             Some(0),
@@ -1530,7 +1586,10 @@ mode = "sequential"
             &station_hook,
             Some(&stock_skip),
         ));
-        assert_eq!(read_loc(&mut loc_artist0), "Artist B");
+        assert_eq!(
+            read_loc(&mut loc_artist0),
+            "~fo|FontName=$font7~Artist B~fo~"
+        );
 
         // CycleMode flashes mode_banner_tag(mode) on artist field.
         assert!(!ctrl.dispatch_runtime_action(
@@ -1540,7 +1599,10 @@ mode = "sequential"
             &station_hook,
             Some(&stock_skip),
         ));
-        assert_eq!(read_loc(&mut loc_artist0), "[随机] Artist B");
+        assert_eq!(
+            read_loc(&mut loc_artist0),
+            "[随机] ~fo|FontName=$font7~Artist B~fo~"
+        );
 
         // Bank switch updates HUD station name, track title & increments cover generation.
         assert!(!ctrl.dispatch_runtime_action(
@@ -1550,8 +1612,14 @@ mode = "sequential"
             &station_hook,
             Some(&stock_skip),
         ));
-        assert_eq!(read_loc(&mut loc_st0), "Bank Two FM");
-        assert_eq!(read_loc(&mut loc_title0), "Bank Two");
+        assert_eq!(
+            read_loc(&mut loc_st0),
+            "~fo|FontName=$font7~Bank Two FM~fo~"
+        );
+        assert_eq!(
+            read_loc(&mut loc_title0),
+            "~fo|FontName=$font7~Bank Two~fo~"
+        );
         assert_eq!(ctrl.hud.as_ref().unwrap().cached_cover_generation(0), 2);
 
         // HotReload flashes RELOAD_BANNER_TAG and increments cover generation.
@@ -1562,7 +1630,10 @@ mode = "sequential"
             &station_hook,
             Some(&stock_skip),
         ));
-        assert_eq!(read_loc(&mut loc_artist0), "[已重载] Artist D");
+        assert_eq!(
+            read_loc(&mut loc_artist0),
+            "[已重载] ~fo|FontName=$font7~Artist D~fo~"
+        );
         assert_eq!(ctrl.hud.as_ref().unwrap().cached_cover_generation(0), 3);
 
         drop(ctrl);

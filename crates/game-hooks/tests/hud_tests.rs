@@ -10,15 +10,18 @@ static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use game_hooks::audio_hook::HookError;
 use game_hooks::hud_hook::{
-    custom_cover_ttdb_hash, custom_slot_from_cover_hash, detect_system_cjk_support,
-    format_artist_with_banner, is_cjk_code_page, is_cjk_lang_id, mode_banner_tag, monotonic_now_ms,
+    apply_native_latin_font_tags, custom_cover_ttdb_hash, custom_slot_from_cover_hash,
+    detect_system_cjk_support, format_artist_with_banner, format_hud_field_bounded,
+    is_cjk_code_page, is_cjk_lang_id, mode_banner_tag, monotonic_now_ms,
     probe_station_ui_entries_with, sanitize_for_locale, HudMetadataHook, StationUiNameField,
     StationUiProbeReport, BANNER_DURATION_MS, CUSTOM_ARTIST_HASHES, CUSTOM_COVER_HASH_BASES,
-    CUSTOM_STATION_HASHES, CUSTOM_TITLE_HASHES, DXGI_FORMAT_R8G8B8A8_UNORM, RELOAD_BANNER_TAG,
-    SIG_CALL_DOES_TTDB_EXIST, SIG_CALL_GET_STATION_UI_INFO, SIG_CALL_GET_TRACK_ARTIST_HASH,
-    SIG_CALL_GET_TRACK_TITLE_HASH, SIG_CREATE_GRC_TEXTURE, SIG_CTEXT_GET_BY_HASH,
-    SIG_DEFERRED_RELEASE_GRC_TEXTURE, SIG_GET_TEXT_BY_HASH_LOCKED, SIG_INIT_GRC_TEXTURE_DESC,
+    CUSTOM_STATION_HASHES, CUSTOM_TITLE_HASHES, DXGI_FORMAT_R8G8B8A8_UNORM,
+    NATIVE_LATIN_FONT_CLOSE, NATIVE_LATIN_FONT_OPEN, RELOAD_BANNER_TAG, SIG_CALL_DOES_TTDB_EXIST,
+    SIG_CALL_GET_STATION_UI_INFO, SIG_CALL_GET_TRACK_ARTIST_HASH, SIG_CALL_GET_TRACK_TITLE_HASH,
+    SIG_CREATE_GRC_TEXTURE, SIG_CTEXT_GET_BY_HASH, SIG_DEFERRED_RELEASE_GRC_TEXTURE,
+    SIG_GET_TEXT_BY_HASH_LOCKED, SIG_GET_TTDB_DIMENSIONS, SIG_INIT_GRC_TEXTURE_DESC,
     SIG_LOCALISED_STRING_GET, SIG_LOCALISED_STRING_RESOLVE, SIG_RESOLVE_TTDB_TEXTURE,
+    SIG_TTDB_LOOKUP, SIG_UI_TTDB_POLL_LOAD, SIG_UI_TTDB_RELEASE, SIG_UI_TTDB_START_LOAD,
     STATION_UI_NOT_FOUND_SENTINEL,
 };
 use game_hooks::sigscan::{count_matches, parse_pe64_sections, scan_bytes};
@@ -364,6 +367,56 @@ fn test_localised_string_get_signature_unique_in_local_binary() {
         text.virtual_address as u64 + release_tex_off as u64,
         0x00BF_B010
     );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_UI_TTDB_START_LOAD),
+        1,
+        "SIG_UI_TTDB_START_LOAD must match exactly once in .text"
+    );
+    let ui_start_off =
+        scan_bytes(&text_bytes, &SIG_UI_TTDB_START_LOAD).expect("ui ttdb start sig missing");
+    assert_eq!(
+        text.virtual_address as u64 + ui_start_off as u64,
+        0x0196_9970
+    );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_UI_TTDB_POLL_LOAD),
+        1,
+        "SIG_UI_TTDB_POLL_LOAD must match exactly once in .text"
+    );
+    let ui_poll_off =
+        scan_bytes(&text_bytes, &SIG_UI_TTDB_POLL_LOAD).expect("ui ttdb poll sig missing");
+    assert_eq!(
+        text.virtual_address as u64 + ui_poll_off as u64,
+        0x0031_F9F0
+    );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_UI_TTDB_RELEASE),
+        1,
+        "SIG_UI_TTDB_RELEASE must match exactly once in .text"
+    );
+    let ui_rel_off =
+        scan_bytes(&text_bytes, &SIG_UI_TTDB_RELEASE).expect("ui ttdb release sig missing");
+    assert_eq!(text.virtual_address as u64 + ui_rel_off as u64, 0x022F_0AF0);
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_GET_TTDB_DIMENSIONS),
+        1,
+        "SIG_GET_TTDB_DIMENSIONS must match exactly once in .text"
+    );
+    let dims_off =
+        scan_bytes(&text_bytes, &SIG_GET_TTDB_DIMENSIONS).expect("ttdb dims sig missing");
+    assert_eq!(text.virtual_address as u64 + dims_off as u64, 0x015B_E960);
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_TTDB_LOOKUP),
+        1,
+        "SIG_TTDB_LOOKUP must match exactly once in .text"
+    );
+    let lookup_off = scan_bytes(&text_bytes, &SIG_TTDB_LOOKUP).expect("ttdb lookup sig missing");
+    assert_eq!(text.virtual_address as u64 + lookup_off as u64, 0x04F6_6960);
 }
 
 #[test]
@@ -553,7 +606,10 @@ fn test_minhook_detour_localised_string_ring_buffer_banner_expiry_and_cjk_trunca
             CStr::from_ptr(p_a0).to_str().unwrap(),
             "[单曲循环] 夜行艺术家"
         );
-        assert_eq!(CStr::from_ptr(p_st1).to_str().unwrap(), "Vice Synth");
+        assert_eq!(
+            CStr::from_ptr(p_st1).to_str().unwrap(),
+            "~fo|FontName=$font7~Vice Synth~fo~"
+        );
     }
 
     // Wait past banner expiry -> UI detour automatically drops banner without another update call.
@@ -567,7 +623,8 @@ fn test_minhook_detour_localised_string_ring_buffer_banner_expiry_and_cjk_trunca
     }
 
     // Ring buffer pointer stability + multi-byte UTF-8 boundary truncation safety (255 max payload bytes).
-    let long_cjk = format!("A{}", "夜".repeat(100)); // 1 + 300 = 301 bytes -> cuts cleanly at 1 + 84*3 = 253 bytes
+    // `"~fo|FontName=$font7~A~fo~"` (25 bytes) + 76 * `"夜"` (228 bytes) = 253 bytes.
+    let long_cjk = format!("A{}", "夜".repeat(100));
     let long_meta = TrackMeta {
         title: long_cjk,
         artist: "Artist".to_owned(),
@@ -582,7 +639,7 @@ fn test_minhook_detour_localised_string_ring_buffer_banner_expiry_and_cjk_trunca
     let str_title_1 = unsafe { CStr::from_ptr(ptr_title_1).to_str() }
         .expect("truncated CJK title must remain valid NUL-terminated UTF-8");
     assert_eq!(str_title_1.len(), 253);
-    assert!(str_title_1.starts_with("A夜"));
+    assert!(str_title_1.starts_with("~fo|FontName=$font7~A~fo~夜"));
 
     // Rotate once more -> previous pointer stays immutable and distinct while ring rotates.
     hook.update_slot_display(
@@ -603,7 +660,10 @@ fn test_minhook_detour_localised_string_ring_buffer_banner_expiry_and_cjk_trunca
     assert_ne!(ptr_title_1, ptr_title_2);
     unsafe {
         assert_eq!(CStr::from_ptr(ptr_title_1).to_str().unwrap().len(), 253);
-        assert_eq!(CStr::from_ptr(ptr_title_2).to_str().unwrap(), "Next Song");
+        assert_eq!(
+            CStr::from_ptr(ptr_title_2).to_str().unwrap(),
+            "~fo|FontName=$font7~Next Song~fo~"
+        );
     }
 
     // Switch locale to non-CJK -> immediately re-sanitizes populated slots and applies to new updates.
@@ -1137,7 +1197,7 @@ fn test_minhook_detour_ctext_and_track_title_artist_hashes() {
         assert!(!loc_station.cached_utf8.is_null());
         assert_eq!(
             CStr::from_ptr(loc_station.cached_utf8).to_str().unwrap(),
-            "自定义电台 1"
+            "自定义电台 ~fo|FontName=$font7~1~fo~"
         );
 
         let mut loc_stock = SyntheticLocalisedString::new(core::ptr::null(), 0xDEAD_BEEF, 0x00);
@@ -1223,7 +1283,10 @@ fn test_minhook_detour_ctext_and_track_title_artist_hashes() {
 
         // 4. Outer fallback + CText_GetByHash still work seamlessly.
         let st_ptr = ctext_fn(&mut dummy_slot_key, 0x8F99_89F8, 0);
-        assert_eq!(CStr::from_ptr(st_ptr).to_str().unwrap(), "自定义电台 1");
+        assert_eq!(
+            CStr::from_ptr(st_ptr).to_str().unwrap(),
+            "自定义电台 ~fo|FontName=$font7~1~fo~"
+        );
         assert!(ctext_fn(&mut dummy_slot_key, 0xDEAD_BEEF, 0).is_null());
 
         assert_eq!(title_hash_fn((&zero_handle as *const u32).cast()), 0);
@@ -1509,7 +1572,10 @@ fn test_minhook_get_station_ui_info_detour_overrides_custom_station_and_preserve
         assert_eq!(custom_out.field_04 & 0xFFFF_FF00, CUSTOM_STATION_HASHES[0]);
         assert_eq!(custom_out.pad_14, 0xDEAD_BEEF);
         let text_ptr = ctext_fn(&mut slot_key, custom_out.field_04, 0);
-        assert_eq!(CStr::from_ptr(text_ptr).to_str().unwrap(), "自定义电台 1");
+        assert_eq!(
+            CStr::from_ptr(text_ptr).to_str().unwrap(),
+            "自定义电台 ~fo|FontName=$font7~1~fo~"
+        );
     }
 
     // 2. Field10 mode: fills field_10 with sentinel and replaces 0xA4CB4487 in field_04 with modal_field_04
@@ -1530,7 +1596,10 @@ fn test_minhook_get_station_ui_info_detour_overrides_custom_station_and_preserve
         assert_eq!(custom_f10.field_10 & 0xFFFF_FF00, CUSTOM_STATION_HASHES[0]);
         assert_eq!(custom_f10.pad_14, 0xCAFE_1234);
         let text_ptr = ctext_fn(&mut slot_key, custom_f10.field_10, 0);
-        assert_eq!(CStr::from_ptr(text_ptr).to_str().unwrap(), "自定义电台 1");
+        assert_eq!(
+            CStr::from_ptr(text_ptr).to_str().unwrap(),
+            "自定义电台 ~fo|FontName=$font7~1~fo~"
+        );
     }
 
     // 3. Field08CstrKey mode: points field_08 to ASCII key whose JOAAT resolves via CText_GetByHash
@@ -1549,7 +1618,10 @@ fn test_minhook_get_station_ui_info_detour_overrides_custom_station_and_preserve
             .to_str()
             .unwrap();
         let text_ptr = ctext_fn(&mut slot_key, joaat_lower(key_str), 0);
-        assert_eq!(CStr::from_ptr(text_ptr).to_str().unwrap(), "自定义电台 1");
+        assert_eq!(
+            CStr::from_ptr(text_ptr).to_str().unwrap(),
+            "自定义电台 ~fo|FontName=$font7~1~fo~"
+        );
     }
 
     let hits = hook.override_hit_counts();
@@ -1748,6 +1820,11 @@ fn test_minhook_cover_ttdb_bridge_uploads_caches_hot_reloads_and_releases() {
     let init_desc_rva = 0x1F00usize;
     let create_tex_rva = 0x2100usize;
     let deferred_rel_rva = 0x2300usize;
+    let ui_start_rva = 0x2500usize;
+    let ui_poll_rva = 0x2700usize;
+    let ui_release_rva = 0x2900usize;
+    let ttdb_dims_rva = 0x2B00usize;
+    let ttdb_lookup_rva = 0x2D00usize;
 
     unsafe {
         let code = core::slice::from_raw_parts_mut(base as *mut u8, image_size);
@@ -1810,12 +1887,65 @@ fn test_minhook_cover_ttdb_bridge_uploads_caches_hot_reloads_and_releases() {
             .copy_from_slice(SIG_CREATE_GRC_TEXTURE.bytes);
         code[deferred_rel_rva..deferred_rel_rva + SIG_DEFERRED_RELEASE_GRC_TEXTURE.bytes.len()]
             .copy_from_slice(SIG_DEFERRED_RELEASE_GRC_TEXTURE.bytes);
+
+        // UI TTDB loader + dimensions + lookup signatures (stock fallbacks write state=3 / noop / 0.0 / NULL)
+        // StartLoad: calls `ttdb_null_helper_rva` (returns 0), branches +0x1B to epilogue that sets state=3 and returns.
+        code[ui_start_rva..ui_start_rva + SIG_UI_TTDB_START_LOAD.bytes.len()]
+            .copy_from_slice(SIG_UI_TTDB_START_LOAD.bytes);
+        let start_call_rel = (ttdb_null_helper_rva as isize) - ((ui_start_rva + 0x11) as isize);
+        code[ui_start_rva + 0x0D..ui_start_rva + 0x11]
+            .copy_from_slice(&(start_call_rel as i32).to_le_bytes());
+        let start_fail_stub: [u8; 14] = [
+            0xC7, 0x46, 0x10, 0x03, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3, 0x90,
+        ];
+        code[ui_start_rva + 0x31..ui_start_rva + 0x31 + start_fail_stub.len()]
+            .copy_from_slice(&start_fail_stub);
+
+        // PollLoad: calls `ttdb_null_helper_rva` (returns 0), branches +0x29 to clean epilogue.
+        code[ui_poll_rva..ui_poll_rva + SIG_UI_TTDB_POLL_LOAD.bytes.len()]
+            .copy_from_slice(SIG_UI_TTDB_POLL_LOAD.bytes);
+        let poll_call_rel = (ttdb_null_helper_rva as isize) - ((ui_poll_rva + 0x1E) as isize);
+        code[ui_poll_rva + 0x1A..ui_poll_rva + 0x1E]
+            .copy_from_slice(&(poll_call_rel as i32).to_le_bytes());
+        let poll_epilogue: [u8; 8] = [0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xC3];
+        code[ui_poll_rva + 0x4B..ui_poll_rva + 0x4B + poll_epilogue.len()]
+            .copy_from_slice(&poll_epilogue);
+
+        // Release: calls `ttdb_null_helper_rva`, jumps to set-state-0 helper.
+        code[ui_release_rva..ui_release_rva + SIG_UI_TTDB_RELEASE.bytes.len()]
+            .copy_from_slice(SIG_UI_TTDB_RELEASE.bytes);
+        let rel_call_rel = (ttdb_null_helper_rva as isize) - ((ui_release_rva + 0x11) as isize);
+        code[ui_release_rva + 0x0D..ui_release_rva + 0x11]
+            .copy_from_slice(&(rel_call_rel as i32).to_le_bytes());
+        let set_state_rva = ui_release_rva + 0x40;
+        let rel_jmp_rel = (set_state_rva as isize) - ((ui_release_rva + 0x20) as isize);
+        code[ui_release_rva + 0x1C..ui_release_rva + 0x20]
+            .copy_from_slice(&(rel_jmp_rel as i32).to_le_bytes());
+        // `mov dword ptr [rcx+0x10], edx; ret`
+        code[set_state_rva..set_state_rva + 4].copy_from_slice(&[0x89, 0x51, 0x10, 0xC3]);
+
+        // GetTtdbDimensions: calls `ttdb_null_helper_rva` (returns 0), branches +0x45 to clean epilogue (`out = [0.0, 0.0]`).
+        code[ttdb_dims_rva..ttdb_dims_rva + SIG_GET_TTDB_DIMENSIONS.bytes.len()]
+            .copy_from_slice(SIG_GET_TTDB_DIMENSIONS.bytes);
+        let dims_call_rel = (ttdb_null_helper_rva as isize) - ((ttdb_dims_rva + 0x1C) as isize);
+        code[ttdb_dims_rva + 0x18..ttdb_dims_rva + 0x1C]
+            .copy_from_slice(&(dims_call_rel as i32).to_le_bytes());
+        let dims_epilogue: [u8; 6] = [0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3];
+        code[ttdb_dims_rva + 0x66..ttdb_dims_rva + 0x66 + dims_epilogue.len()]
+            .copy_from_slice(&dims_epilogue);
+
+        // TtdbLookup: match SIG_TTDB_LOOKUP (stock path overwritten after install to safe `xor eax, eax; ret` mock).
+        code[ttdb_lookup_rva..ttdb_lookup_rva + SIG_TTDB_LOOKUP.bytes.len()]
+            .copy_from_slice(SIG_TTDB_LOOKUP.bytes);
     }
 
     let hook = HudMetadataHook::install(base, image_size).expect("install hud hook");
     assert!(hook.has_station_ui_info_hook());
     assert!(hook.has_cover_bridge());
     assert!(hook.has_does_ttdb_exist_hook());
+    assert!(hook.has_ttdb_loader_hooks());
+    assert!(hook.has_ttdb_dimensions_hook());
+    assert!(hook.has_ttdb_lookup_hook());
 
     // Redirect the unhooked helper targets to our Rust mocks after signature discovery.
     write_abs_jmp(
@@ -1876,6 +2006,16 @@ fn test_minhook_cover_ttdb_bridge_uploads_caches_hot_reloads_and_releases() {
         u64,
         *const [f32; 4],
     ) -> *mut c_void = unsafe { core::mem::transmute(base + resolve_ttdb_rva) };
+    let ui_start_fn: unsafe extern "C" fn(*mut u8) =
+        unsafe { core::mem::transmute(base + ui_start_rva) };
+    let ui_poll_fn: unsafe extern "C" fn(*mut u8) =
+        unsafe { core::mem::transmute(base + ui_poll_rva) };
+    let ui_release_fn: unsafe extern "C" fn(*mut u8) =
+        unsafe { core::mem::transmute(base + ui_release_rva) };
+    let ttdb_dims_fn: unsafe extern "C" fn(*mut [f32; 2], u64) =
+        unsafe { core::mem::transmute(base + ttdb_dims_rva) };
+    let ttdb_lookup_fn: unsafe extern "C" fn(u64) -> *const c_void =
+        unsafe { core::mem::transmute(base + ttdb_lookup_rva) };
 
     let mut loader_buf = [0u8; 0x30];
     let fake_tex_mgr = 0x0001_0000_00AA_BBCCusize;
@@ -1898,6 +2038,53 @@ fn test_minhook_cover_ttdb_bridge_uploads_caches_hot_reloads_and_releases() {
         // DoesTtdbExist returns 1 for custom cover hash and 0 for stock hash
         assert_eq!(does_exist_fn(ui_out_v1.field_08), 1);
         assert_eq!(does_exist_fn(0xA9F0_C7E3_951A_62E2), 0);
+
+        // TtdbLookup returns a non-null dummy entry for custom cover hash
+        let lookup_ptr = ttdb_lookup_fn(ui_out_v1.field_08);
+        assert!(!lookup_ptr.is_null());
+
+        // uiTtdbTextureRequest lifecycle: StartLoad -> state 1 (LOADING), PollLoad -> state 2 (READY), Release -> state 0
+        let mut custom_req = [0u8; 0x28];
+        custom_req[0x18..0x20].copy_from_slice(&ui_out_v1.field_08.to_le_bytes());
+        ui_start_fn(custom_req.as_mut_ptr());
+        assert_eq!(
+            u32::from_le_bytes(custom_req[0x10..0x14].try_into().unwrap()),
+            1
+        );
+        ui_poll_fn(custom_req.as_mut_ptr());
+        assert_eq!(
+            u32::from_le_bytes(custom_req[0x10..0x14].try_into().unwrap()),
+            2
+        );
+
+        // Stock uiTtdbTextureRequest passes through to original (state -> 3 FAILED, PollLoad keeps 3)
+        let mut stock_req = [0u8; 0x28];
+        stock_req[0x18..0x20].copy_from_slice(&0xA9F0_C7E3_951A_62E2u64.to_le_bytes());
+        ui_start_fn(stock_req.as_mut_ptr());
+        assert_eq!(
+            u32::from_le_bytes(stock_req[0x10..0x14].try_into().unwrap()),
+            3
+        );
+        ui_poll_fn(stock_req.as_mut_ptr());
+        assert_eq!(
+            u32::from_le_bytes(stock_req[0x10..0x14].try_into().unwrap()),
+            3
+        );
+
+        // GetTtdbDimensions returns [256.0, 256.0] for custom hash and [0.0, 0.0] for stock fallback
+        let mut custom_wh = [-1.0f32; 2];
+        ttdb_dims_fn(&mut custom_wh, ui_out_v1.field_08);
+        assert_eq!(custom_wh, [COVER_SIZE as f32, COVER_SIZE as f32]);
+        let mut stock_wh = [99.0f32; 2];
+        ttdb_dims_fn(&mut stock_wh, 0xA9F0_C7E3_951A_62E2);
+        assert_eq!(stock_wh, [0.0, 0.0]);
+
+        // Release resets custom request state back to 0 without touching UnpinTtdbHash
+        ui_release_fn(custom_req.as_mut_ptr());
+        assert_eq!(
+            u32::from_le_bytes(custom_req[0x10..0x14].try_into().unwrap()),
+            0
+        );
 
         // Stock hash passes through to original (returns NULL)
         assert!(resolve_ttdb_fn(
@@ -1970,6 +2157,10 @@ fn test_minhook_cover_ttdb_bridge_uploads_caches_hot_reloads_and_releases() {
     }
 
     let hits = hook.override_hit_counts();
+    assert_eq!(hits.cover_lookup_hits, 1);
+    assert_eq!(hits.cover_loader_start_hits, 1);
+    assert_eq!(hits.cover_loader_ready_hits, 1);
+    assert_eq!(hits.cover_dim_hits, 1);
     assert_eq!(hits.cover_upload_count, 2);
     assert_eq!(hits.cover_resolve_hits, 3);
 
@@ -1984,4 +2175,109 @@ fn test_minhook_cover_ttdb_bridge_uploads_caches_hot_reloads_and_releases() {
     unsafe {
         VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE);
     }
+}
+
+#[test]
+fn test_native_latin_font7_tags_and_bounded_truncation() {
+    // Matches Rockstar's exact stock Chinese GXT2 formatting for Latin/digit runs.
+    assert_eq!(
+        apply_native_latin_font_tags("非洲乐行FM", true),
+        "非洲乐行~fo|FontName=$font7~FM~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("V摇滚", true),
+        "~fo|FontName=$font7~V~fo~摇滚"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("VCRR", true),
+        "~fo|FontName=$font7~VCRR~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("自定义电台 1", true),
+        "自定义电台 ~fo|FontName=$font7~1~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("Blinding Lights", true),
+        "~fo|FontName=$font7~Blinding Lights~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("The Weeknd", true),
+        "~fo|FontName=$font7~The Weeknd~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("N011 & Ayjay Bobo ft. Monochrome", true),
+        "~fo|FontName=$font7~N011 & Ayjay Bobo ft. Monochrome~fo~"
+    );
+
+    // Pure CJK and CJK banners stay completely untagged in the native Chinese font.
+    assert_eq!(
+        apply_native_latin_font_tags("乡村民谣电台", true),
+        "乡村民谣电台"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("周杰伦, 费玉清", true),
+        "周杰伦, 费玉清"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("[单曲循环] 夜行艺术家", true),
+        "[单曲循环] 夜行艺术家"
+    );
+
+    // Mixed CJK + Latin titles, multi-artist lists, and status banners keep boundary punctuation clean.
+    assert_eq!(
+        apply_native_latin_font_tags("[随机] The Weeknd", true),
+        "[随机] ~fo|FontName=$font7~The Weeknd~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("[Paused] The Weeknd", true),
+        "~fo|FontName=$font7~[Paused] The Weeknd~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("[Paused] 周杰伦", true),
+        "~fo|FontName=$font7~[Paused]~fo~ 周杰伦"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("夜曲 (Nocturne)", true),
+        "夜曲 ~fo|FontName=$font7~(Nocturne)~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("周杰伦, Jay Chou", true),
+        "周杰伦, ~fo|FontName=$font7~Jay Chou~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("周杰伦 (feat. 费玉清)", true),
+        "周杰伦 (~fo|FontName=$font7~feat.~fo~ 费玉清)"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("Café Tacvba", true),
+        "~fo|FontName=$font7~Café Tacvba~fo~"
+    );
+    // Literal `~` in track metadata is neutralized to `-` so Scaleform markup never breaks.
+    assert_eq!(
+        apply_native_latin_font_tags("Love ~ Live", true),
+        "~fo|FontName=$font7~Love - Live~fo~"
+    );
+    // Already-tagged strings and non-CJK builds pass through unchanged.
+    assert_eq!(
+        apply_native_latin_font_tags("大围栏~fo|FontName=$font7~FM~fo~", true),
+        "大围栏~fo|FontName=$font7~FM~fo~"
+    );
+    assert_eq!(
+        apply_native_latin_font_tags("Blinding Lights", false),
+        "Blinding Lights"
+    );
+
+    // Bounded formatting must NEVER exceed max_bytes or leave an unclosed `~fo|FontName=$font7~` tag.
+    let long_ascii = "A".repeat(300);
+    let bounded = format_hud_field_bounded(&long_ascii, true, 255);
+    assert_eq!(bounded.len(), 255);
+    assert!(bounded.starts_with(NATIVE_LATIN_FONT_OPEN));
+    assert!(bounded.ends_with(NATIVE_LATIN_FONT_CLOSE));
+    assert_eq!(bounded.matches(NATIVE_LATIN_FONT_OPEN).count(), 1);
+    assert_eq!(bounded.matches(NATIVE_LATIN_FONT_CLOSE).count(), 1);
+
+    // Tight boundary right below tag overhead omits the partial tag rather than emitting broken markup.
+    let tight = format_hud_field_bounded("中文ABCDEF", true, 12);
+    assert_eq!(tight, "中文");
+    assert!(tight.len() <= 12);
 }
