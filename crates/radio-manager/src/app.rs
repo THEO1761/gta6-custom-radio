@@ -11,7 +11,9 @@ use radio_core::cover::{load_or_generate_cover, COVER_SIZE};
 use radio_core::metadata::{is_supported_audio, read_track_meta};
 
 use radio_manager::deploy::{
-    deploy_mod_dll, detect_default_mods_or_game_dir, find_built_mod_dll, DeployMode,
+    detect_initial_target_dir, find_built_mod_dll, inspect_target_dir, install_or_update_mod,
+    load_manager_prefs, save_manager_prefs, uninstall_mod, DeployMode, ManagerPrefs,
+    TargetInstallStatus,
 };
 use radio_manager::fonts::install_chinese_fonts;
 
@@ -513,8 +515,9 @@ pub struct RadioManagerApp {
     active_tab: ActiveTab,
     track_search: String,
     dirty: bool,
-    config_exists: bool,
-    game_exe_detected: bool,
+    install_status: TargetInstallStatus,
+    uninstall_remove_config: bool,
+    confirm_uninstall: bool,
     status_toast: Option<StatusToast>,
     detected_mod_dll: Option<PathBuf>,
     cover_textures: HashMap<CoverCacheKey, egui::TextureHandle>,
@@ -525,53 +528,110 @@ impl RadioManagerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_context(&cc.egui_ctx);
 
-        let default_dir = detect_default_mods_or_game_dir();
-        let target_dir_input = default_dir.to_string_lossy().into_owned();
+        let cli_dir = std::env::args_os().nth(1).map(PathBuf::from);
+        let saved_prefs = load_manager_prefs();
+        let initial_dir = detect_initial_target_dir(cli_dir.as_deref(), saved_prefs.as_ref());
+        let has_initial_dir = initial_dir.is_some();
+
+        let deploy_mode = match (&initial_dir, &saved_prefs) {
+            (Some(dir), _)
+                if dir.join("game_scarlett_master.exe").is_file()
+                    && !dir.join("gta6_custom_radio.dll").is_file() =>
+            {
+                DeployMode::GameRootProxy
+            }
+            (_, Some(prefs)) => prefs.deploy_mode,
+            _ => DeployMode::NativeModsFolder,
+        };
+
+        let target_dir_input = initial_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let detected_mod_dll = find_built_mod_dll();
 
         let mut app = Self {
-            deploy_mode: DeployMode::NativeModsFolder,
+            deploy_mode,
             target_dir_input,
             config: RadioConfig::default(),
             keybind_buffers: KeybindBuffers::from_controls(&ControlsConfig::default()),
             selected_station: None,
-            active_tab: ActiveTab::Stations,
+            active_tab: if has_initial_dir {
+                ActiveTab::Stations
+            } else {
+                ActiveTab::Deploy
+            },
             track_search: String::new(),
             dirty: false,
-            config_exists: false,
-            game_exe_detected: false,
+            install_status: TargetInstallStatus::default(),
+            uninstall_remove_config: false,
+            confirm_uninstall: false,
             status_toast: None,
             detected_mod_dll,
             cover_textures: HashMap::new(),
             track_cache: TrackCache::default(),
         };
 
-        app.reload_config_from_target(false);
+        if has_initial_dir {
+            app.reload_config_from_target(false);
+        } else {
+            app.refresh_target_flags();
+        }
         app
+    }
+
+    fn has_target_dir(&self) -> bool {
+        !self.target_dir_input.trim().is_empty()
     }
 
     fn target_dir(&self) -> PathBuf {
         let trimmed = self.target_dir_input.trim();
         if trimmed.is_empty() {
-            PathBuf::from(".")
+            PathBuf::new()
         } else {
             PathBuf::from(trimmed)
         }
     }
 
     fn config_path(&self) -> PathBuf {
-        self.target_dir().join(CONFIG_FILE_NAME)
+        let dir = self.target_dir();
+        if dir.as_os_str().is_empty() {
+            PathBuf::from(CONFIG_FILE_NAME)
+        } else {
+            dir.join(CONFIG_FILE_NAME)
+        }
+    }
+
+    fn persist_prefs(&self) {
+        if !self.has_target_dir() {
+            return;
+        }
+        let prefs = ManagerPrefs {
+            last_target_dir: self.target_dir_input.trim().to_owned(),
+            deploy_mode: self.deploy_mode,
+        };
+        let _ = save_manager_prefs(&prefs);
     }
 
     fn refresh_target_flags(&mut self) {
         let dir = self.target_dir();
-        self.config_exists = dir.join(CONFIG_FILE_NAME).is_file();
-        self.game_exe_detected = dir.join("game_scarlett_master.exe").is_file();
+        self.install_status = inspect_target_dir(&dir, self.deploy_mode);
+        self.detected_mod_dll = find_built_mod_dll();
     }
 
     fn reload_config_from_target(&mut self, notify_user: bool) {
+        self.confirm_uninstall = false;
         self.refresh_target_flags();
-        self.detected_mod_dll = find_built_mod_dll();
+        if !self.has_target_dir() {
+            if notify_user {
+                self.status_toast = Some(StatusToast {
+                    is_error: true,
+                    message: "请先在「安装与卸载」页选择安装目录".to_owned(),
+                });
+            }
+            return;
+        }
+        self.persist_prefs();
         let path = self.config_path();
         match RadioConfig::load_or_default(&path) {
             Ok(cfg) => {
@@ -586,7 +646,7 @@ impl RadioManagerApp {
                 self.track_search.clear();
                 self.invalidate_previews();
                 if notify_user {
-                    let msg = if self.config_exists {
+                    let msg = if self.install_status.config_exists {
                         format!("已加载配置：{}", path.display())
                     } else {
                         format!("目录暂无 {CONFIG_FILE_NAME}，已载入默认模板")
@@ -610,12 +670,21 @@ impl RadioManagerApp {
     }
 
     fn save_config(&mut self) {
+        if !self.has_target_dir() {
+            self.active_tab = ActiveTab::Deploy;
+            self.status_toast = Some(StatusToast {
+                is_error: true,
+                message: "请先在「安装与卸载」页选择目标目录，再保存配置".to_owned(),
+            });
+            return;
+        }
         self.keybind_buffers
             .sync_to_controls(&mut self.config.controls);
         let path = self.config_path();
         match self.config.save(&path) {
             Ok(()) => {
                 self.dirty = false;
+                self.persist_prefs();
                 self.refresh_target_flags();
                 self.status_toast = Some(StatusToast {
                     is_error: false,
@@ -632,11 +701,19 @@ impl RadioManagerApp {
     }
 
     fn deploy_mod(&mut self) {
+        self.confirm_uninstall = false;
+        if !self.has_target_dir() {
+            self.status_toast = Some(StatusToast {
+                is_error: true,
+                message: "请先点击「选择目录...」指定启动器 mods 文件夹或游戏根目录".to_owned(),
+            });
+            return;
+        }
         self.detected_mod_dll = find_built_mod_dll();
         let source_dll = match self.detected_mod_dll.clone() {
             Some(path) => path,
             None => match rfd::FileDialog::new()
-                .set_title("选择编译好的 Mod DLL (proxy_libhttpclient.dll / gta6_custom_radio.dll)")
+                .set_title("选择编译好的 Mod DLL (gta6_custom_radio.dll / proxy_libhttpclient.dll)")
                 .add_filter("DLL 动态库", &["dll"])
                 .pick_file()
             {
@@ -644,7 +721,7 @@ impl RadioManagerApp {
                 None => {
                     self.status_toast = Some(StatusToast {
                         is_error: true,
-                        message: "已取消部署：未找到或未选择源 DLL 文件".to_owned(),
+                        message: "已取消安装：未找到或未选择源 DLL 文件".to_owned(),
                     });
                     return;
                 }
@@ -652,24 +729,123 @@ impl RadioManagerApp {
         };
 
         let target_dir = self.target_dir();
-        match deploy_mod_dll(&source_dll, &target_dir, self.deploy_mode) {
-            Ok(dest) => {
-                self.refresh_target_flags();
+        match install_or_update_mod(&source_dll, &target_dir, self.deploy_mode) {
+            Ok(report) => {
+                self.persist_prefs();
+                if report.config_seeded {
+                    self.reload_config_from_target(false);
+                } else {
+                    self.refresh_target_flags();
+                }
+
+                let mut notes = Vec::new();
+                if report.created_orig_backup {
+                    if let Some(sha) = &report.orig_backup_sha256 {
+                        notes.push(format!(
+                            "已备份原版 DLL (SHA-256: {}…)",
+                            &sha[..12.min(sha.len())]
+                        ));
+                    } else {
+                        notes.push("已备份原版 DLL".to_owned());
+                    }
+                }
+                if report.config_seeded {
+                    notes.push("已初始化 custom_radio.toml".to_owned());
+                }
+                let suffix = if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", notes.join("，"))
+                };
+
                 self.status_toast = Some(StatusToast {
                     is_error: false,
                     message: format!(
-                        "Mod DLL 已更新：{} ← {}",
-                        dest.display(),
-                        source_dll.display()
+                        "Mod 安装 / 更新成功：{}{}",
+                        report.deployed_dll.display(),
+                        suffix
                     ),
                 });
             }
             Err(err) => {
                 self.status_toast = Some(StatusToast {
                     is_error: true,
-                    message: format!("部署失败（若游戏正在运行请先关闭游戏）：{err}"),
+                    message: format!("安装失败（若游戏正在运行请先关闭游戏）：{err}"),
                 });
             }
+        }
+    }
+
+    fn run_uninstall(&mut self) {
+        self.confirm_uninstall = false;
+        if !self.has_target_dir() {
+            self.status_toast = Some(StatusToast {
+                is_error: true,
+                message: "请先选择要卸载的目标目录".to_owned(),
+            });
+            return;
+        }
+
+        let target_dir = self.target_dir();
+        match uninstall_mod(&target_dir, self.deploy_mode, self.uninstall_remove_config) {
+            Ok(report) => {
+                self.refresh_target_flags();
+                if report.removed_config_and_data {
+                    self.config = RadioConfig::default();
+                    self.keybind_buffers = KeybindBuffers::from_controls(&self.config.controls);
+                    self.selected_station = if self.config.stations.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                    self.dirty = false;
+                    self.invalidate_previews();
+                }
+                let detail = if report.restored_stock_dll {
+                    let sha = report
+                        .restored_sha256
+                        .as_deref()
+                        .map(|s| format!("SHA-256: {}…", &s[..12.min(s.len())]))
+                        .unwrap_or_default();
+                    format!("已校验并还原原版 libHttpClient.GDK.dll（{sha}）")
+                } else if report.removed_mod_dll {
+                    "已移除 gta6_custom_radio.dll".to_owned()
+                } else {
+                    "目标目录中未发现已安装的 Mod DLL（已清理残留凭证）".to_owned()
+                };
+                let cfg_note = if report.removed_config_and_data {
+                    "，已同时删除配置与 CustomRadio 目录"
+                } else {
+                    "，已保留你的歌单与配置文件"
+                };
+                self.status_toast = Some(StatusToast {
+                    is_error: false,
+                    message: format!("安全卸载完成：{detail}{cfg_note}"),
+                });
+            }
+            Err(err) => {
+                self.status_toast = Some(StatusToast {
+                    is_error: true,
+                    message: format!("卸载失败（若游戏正在运行请先关闭游戏）：{err}"),
+                });
+            }
+        }
+    }
+
+    fn open_target_dir_in_explorer(&mut self) {
+        let dir = self.target_dir();
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            self.status_toast = Some(StatusToast {
+                is_error: true,
+                message: "当前目录不存在，请先选择有效的目标目录".to_owned(),
+            });
+            return;
+        }
+        if let Err(err) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
+            self.status_toast = Some(StatusToast {
+                is_error: true,
+                message: format!("无法打开资源管理器：{err}"),
+            });
         }
     }
 
@@ -790,7 +966,7 @@ impl RadioManagerApp {
                                 for (tab, label) in [
                                     (ActiveTab::Stations, "电台频道"),
                                     (ActiveTab::GlobalAndControls, "快捷键与设置"),
-                                    (ActiveTab::Deploy, "安装与部署"),
+                                    (ActiveTab::Deploy, "安装与卸载"),
                                 ] {
                                     let active = self.active_tab == tab;
                                     let btn = egui::Button::new(
@@ -850,14 +1026,21 @@ impl RadioManagerApp {
                             self.reload_config_from_target(true);
                         }
 
-                        if self.dirty {
+                        if !self.has_target_dir() {
+                            render_pill_badge(
+                                ui,
+                                "● 未选目录",
+                                ACCENT_VIOLET.linear_multiply(0.18),
+                                ACCENT_VIOLET,
+                            );
+                        } else if self.dirty {
                             render_pill_badge(
                                 ui,
                                 "● 未保存",
                                 ACCENT_AMBER.linear_multiply(0.18),
                                 ACCENT_AMBER,
                             );
-                        } else if self.config_exists {
+                        } else if self.install_status.config_exists {
                             render_pill_badge(
                                 ui,
                                 "● 已同步",
@@ -2056,10 +2239,36 @@ impl RadioManagerApp {
             .id_salt("deploy_settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if !self.has_target_dir() {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(24, 22, 42))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_VIOLET.linear_multiply(0.55)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(14.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                render_pill_badge(
+                                    ui,
+                                    "首次设置",
+                                    ACCENT_VIOLET.linear_multiply(0.24),
+                                    ACCENT_VIOLET,
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "请选择您的启动器 mods 文件夹（推荐）或 GTA VI 游戏根目录，然后点击「一键安装 / 更新 Mod」。所选目录会自动记住。",
+                                    )
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                                );
+                            });
+                        });
+                    ui.add_space(12.0);
+                }
+
                 // Card 1: Deployment mode cards
                 card_frame().show(ui, |ui| {
                     ui.label(
-                        RichText::new("选择 Mod 部署方式")
+                        RichText::new("1. 选择 Mod 安装模式")
                             .size(16.0)
                             .strong()
                             .color(TEXT_PRIMARY),
@@ -2074,13 +2283,13 @@ impl RadioManagerApp {
                                 DeployMode::NativeModsFolder,
                                 "启动器 mods 文件夹",
                                 Some("推荐"),
-                                "直接部署 gta6_custom_radio.dll 到 Vodka 等启动器的 mods 目录，完全不修改游戏本体文件。",
+                                "直接部署 gta6_custom_radio.dll 至启动器的 mods 目录（如 Vodka / Larp 等），完全不修改游戏本体文件。",
                             ),
                             (
                                 DeployMode::GameRootProxy,
                                 "游戏根目录代理模式",
                                 None,
-                                "以 libHttpClient.GDK.dll 代理模式部署至游戏根目录，自动备份原版文件为 libHttpClient.GDK.orig.dll。",
+                                "以 libHttpClient.GDK.dll 代理模式部署至游戏根目录，首次安装自动单次备份原版为 libHttpClient.GDK.orig.dll 并校验 SHA-256。",
                             ),
                         ] {
                             let active = self.deploy_mode == mode;
@@ -2147,8 +2356,11 @@ impl RadioManagerApp {
                                 })
                                 .response;
 
-                            if resp.interact(Sense::click()).clicked() {
+                            if resp.interact(Sense::click()).clicked() && self.deploy_mode != mode {
                                 self.deploy_mode = mode;
+                                self.confirm_uninstall = false;
+                                self.persist_prefs();
+                                self.refresh_target_flags();
                             }
                         }
                     });
@@ -2156,31 +2368,32 @@ impl RadioManagerApp {
 
                 ui.add_space(12.0);
 
-                // Card 2: Target directory + live status + deploy CTA
+                // Card 2: Target directory + live status dashboard
                 card_frame().show(ui, |ui| {
                     ui.label(
-                        RichText::new("目标目录与 DLL 状态")
+                        RichText::new("2. 安装目录与状态检测")
                             .size(16.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                     ui.add_space(10.0);
 
-                    render_field_label(ui, "目标目录（Vodka mods 文件夹或 GTA 6 游戏根目录）");
+                    render_field_label(ui, "目标目录（启动器 mods 文件夹或 GTA VI 游戏根目录）");
                     ui.add_space(4.0);
                     let avail_w = ui.available_width();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let input_w = (avail_w - 220.0).max(240.0);
+                        let input_w = (avail_w - 318.0).max(220.0);
                         if ui
                             .add_sized(
                                 [input_w, 32.0],
                                 egui::TextEdit::singleline(&mut self.target_dir_input)
                                     .margin(Margin::symmetric(10.0, 6.0))
-                                    .hint_text("例如：D:\\GTA6\\lau\\GAMER520\\vodka-v0.5.5\\mods"),
+                                    .hint_text("例如：C:\\Games\\Launcher\\mods 或 C:\\Games\\GTA6"),
                             )
                             .changed()
                         {
+                            self.confirm_uninstall = false;
                             self.refresh_target_flags();
                             self.invalidate_previews();
                         }
@@ -2190,16 +2403,29 @@ impl RadioManagerApp {
                             .clicked()
                         {
                             if let Some(folder) = rfd::FileDialog::new()
-                                .set_title("选择 Vodka mods 文件夹或游戏根目录")
+                                .set_title("选择启动器 mods 文件夹或 GTA VI 游戏根目录")
                                 .pick_folder()
                             {
                                 self.target_dir_input = folder.to_string_lossy().into_owned();
+                                if folder.join("game_scarlett_master.exe").is_file()
+                                    && !folder.join("gta6_custom_radio.dll").is_file()
+                                {
+                                    self.deploy_mode = DeployMode::GameRootProxy;
+                                }
                                 self.reload_config_from_target(true);
                             }
                         }
 
                         if ui
-                            .add_sized([100.0, 32.0], egui::Button::new("加载配置"))
+                            .add_sized([96.0, 32.0], egui::Button::new("打开目录"))
+                            .on_hover_text("在 Windows 资源管理器中打开当前目录")
+                            .clicked()
+                        {
+                            self.open_target_dir_in_explorer();
+                        }
+
+                        if ui
+                            .add_sized([96.0, 32.0], egui::Button::new("加载配置"))
                             .clicked()
                         {
                             self.reload_config_from_target(true);
@@ -2208,7 +2434,15 @@ impl RadioManagerApp {
 
                     ui.add_space(14.0);
 
-                    // Status cards
+                    // Live status dashboard
+                    let is_installed = match self.deploy_mode {
+                        DeployMode::NativeModsFolder => self.install_status.native_mod_dll_exists,
+                        DeployMode::GameRootProxy => {
+                            self.install_status.proxy_dll_exists
+                                && self.install_status.orig_backup_exists
+                        }
+                    };
+
                     egui::Frame::none()
                         .fill(BG_ROW_ALT)
                         .rounding(Rounding::same(9.0))
@@ -2218,27 +2452,34 @@ impl RadioManagerApp {
 
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new("配置文件路径：")
+                                    RichText::new("当前安装状态：")
                                         .size(12.5)
                                         .color(TEXT_SECONDARY),
                                 );
-                                ui.label(
-                                    RichText::new(self.config_path().display().to_string())
-                                        .monospace()
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                if self.config_exists {
+                                if !self.has_target_dir() {
                                     render_pill_badge(
                                         ui,
-                                        "已存在",
+                                        "尚未选择目标目录",
+                                        ACCENT_VIOLET.linear_multiply(0.18),
+                                        ACCENT_VIOLET,
+                                    );
+                                } else if is_installed {
+                                    let badge_text = match self.deploy_mode {
+                                        DeployMode::NativeModsFolder => {
+                                            "✓ 已安装（启动器 mods 模式）"
+                                        }
+                                        DeployMode::GameRootProxy => "✓ 已安装（游戏根目录代理模式）",
+                                    };
+                                    render_pill_badge(
+                                        ui,
+                                        badge_text,
                                         STATUS_GREEN.linear_multiply(0.16),
                                         STATUS_GREEN,
                                     );
                                 } else {
                                     render_pill_badge(
                                         ui,
-                                        "首次保存将自动生成",
+                                        "未安装",
                                         ACCENT_AMBER.linear_multiply(0.18),
                                         ACCENT_AMBER,
                                     );
@@ -2247,7 +2488,47 @@ impl RadioManagerApp {
 
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new("待部署 Mod DLL：")
+                                    RichText::new("配置文件路径：")
+                                        .size(12.5)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                let cfg_display = if self.has_target_dir() {
+                                    self.config_path().display().to_string()
+                                } else {
+                                    "请先选择目标目录".to_owned()
+                                };
+                                ui.label(
+                                    RichText::new(cfg_display)
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(if self.has_target_dir() {
+                                            TEXT_PRIMARY
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                );
+                                if self.has_target_dir() {
+                                    if self.install_status.config_exists {
+                                        render_pill_badge(
+                                            ui,
+                                            "已存在",
+                                            STATUS_GREEN.linear_multiply(0.16),
+                                            STATUS_GREEN,
+                                        );
+                                    } else {
+                                        render_pill_badge(
+                                            ui,
+                                            "首次安装或保存将自动生成",
+                                            ACCENT_AMBER.linear_multiply(0.18),
+                                            ACCENT_AMBER,
+                                        );
+                                    }
+                                }
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("源 Mod DLL：")
                                         .size(12.5)
                                         .color(TEXT_SECONDARY),
                                 );
@@ -2260,13 +2541,13 @@ impl RadioManagerApp {
                                     );
                                     render_pill_badge(
                                         ui,
-                                        "已检测到",
+                                        "已自动定位",
                                         STATUS_GREEN.linear_multiply(0.16),
                                         STATUS_GREEN,
                                     );
                                 } else {
                                     ui.label(
-                                        RichText::new("未在默认位置检测到，点击下方按钮时可手动选择 .dll")
+                                        RichText::new("未在软件同目录检测到，点击下方安装按钮时可手动选择 .dll")
                                             .size(12.0)
                                             .color(TEXT_MUTED),
                                     );
@@ -2274,13 +2555,13 @@ impl RadioManagerApp {
                             });
 
                             if self.deploy_mode == DeployMode::GameRootProxy {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new("游戏主程序检测：")
                                             .size(12.5)
                                             .color(TEXT_SECONDARY),
                                     );
-                                    if self.game_exe_detected {
+                                    if self.install_status.game_exe_exists {
                                         render_pill_badge(
                                             ui,
                                             "✓ 已检测到 game_scarlett_master.exe",
@@ -2296,29 +2577,161 @@ impl RadioManagerApp {
                                         );
                                     }
                                 });
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("原版备份校验：")
+                                            .size(12.5)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    if self.install_status.orig_backup_exists {
+                                        match self.install_status.backup_sha256_verified {
+                                            Some(true) => render_pill_badge(
+                                                ui,
+                                                "✓ libHttpClient.GDK.orig.dll SHA-256 校验通过",
+                                                STATUS_GREEN.linear_multiply(0.16),
+                                                STATUS_GREEN,
+                                            ),
+                                            Some(false) => render_pill_badge(
+                                                ui,
+                                                "⚠ 原版备份 SHA-256 与凭证不一致",
+                                                STATUS_RED.linear_multiply(0.18),
+                                                STATUS_RED,
+                                            ),
+                                            None => render_pill_badge(
+                                                ui,
+                                                "● 已检测到 libHttpClient.GDK.orig.dll",
+                                                ACCENT_AMBER.linear_multiply(0.18),
+                                                ACCENT_AMBER,
+                                            ),
+                                        }
+                                    } else {
+                                        render_pill_badge(
+                                            ui,
+                                            "首次安装将自动单次备份原版 DLL",
+                                            BG_ELEVATED,
+                                            TEXT_SECONDARY,
+                                        );
+                                    }
+                                });
                             }
                         });
+                });
 
-                    ui.add_space(14.0);
+                ui.add_space(12.0);
 
-                    ui.horizontal(|ui| {
+                // Card 3: Install / Update & Safe Uninstall actions
+                card_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new("3. 一键安装 / 更新 与 安全卸载")
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(10.0);
+
+                    ui.horizontal_wrapped(|ui| {
                         let deploy_btn = egui::Button::new(
-                            RichText::new("部署 / 更新 Mod DLL")
+                            RichText::new("一键安装 / 更新 Mod")
                                 .size(13.5)
                                 .strong()
                                 .color(Color32::from_rgb(16, 17, 22)),
                         )
                         .fill(ACCENT_GOLD)
                         .rounding(Rounding::same(8.0));
-                        if ui.add_sized([172.0, 36.0], deploy_btn).clicked() {
+                        if ui.add_sized([186.0, 38.0], deploy_btn).clicked() {
                             self.deploy_mod();
                         }
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("仅首次安装或更新 DLL 时点击（请先关闭游戏）；平时改歌单、封面、快捷键只需点击右上角「保存并热重载」。")
+                            RichText::new("首次安装或升级 Mod DLL 时点击（请先关闭游戏）；日常修改歌单、封面或快捷键只需点右上角「保存并热重载」。")
                                 .size(12.0)
                                 .color(TEXT_MUTED),
                         );
+                    });
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        render_toggle_switch(ui, &mut self.uninstall_remove_config);
+                        ui.label(
+                            RichText::new("卸载时一并删除 custom_radio.toml 与 CustomRadio 目录（默认关闭，保留你的歌单与配置）")
+                                .size(12.5)
+                                .color(if self.uninstall_remove_config {
+                                    ACCENT_AMBER
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
+                        );
+                    });
+
+                    ui.add_space(10.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        if !self.confirm_uninstall {
+                            let uninstall_btn = egui::Button::new(
+                                RichText::new("安全卸载 Mod")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(STATUS_RED),
+                            )
+                            .fill(Color32::from_rgb(38, 20, 24))
+                            .stroke(Stroke::new(1.0_f32, STATUS_RED.linear_multiply(0.55)))
+                            .rounding(Rounding::same(8.0));
+                            if ui.add_sized([138.0, 34.0], uninstall_btn).clicked() {
+                                if !self.has_target_dir() {
+                                    self.status_toast = Some(StatusToast {
+                                        is_error: true,
+                                        message: "请先选择要卸载的目标目录".to_owned(),
+                                    });
+                                } else {
+                                    self.confirm_uninstall = true;
+                                }
+                            }
+                            ui.add_space(8.0);
+                            let safe_note = match self.deploy_mode {
+                                DeployMode::NativeModsFolder => {
+                                    "将移除 gta6_custom_radio.dll，绝不修改游戏根目录。"
+                                }
+                                DeployMode::GameRootProxy => {
+                                    "将校验原版备份 SHA-256 并逐字节还原 libHttpClient.GDK.dll 后再清理备份。"
+                                }
+                            };
+                            ui.label(RichText::new(safe_note).size(12.0).color(TEXT_MUTED));
+                        } else {
+                            let confirm_btn = egui::Button::new(
+                                RichText::new("确认立即卸载")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(190, 44, 56))
+                            .stroke(Stroke::new(1.0_f32, STATUS_RED))
+                            .rounding(Rounding::same(8.0));
+                            if ui.add_sized([132.0, 34.0], confirm_btn).clicked() {
+                                self.run_uninstall();
+                            }
+                            let cancel_btn = egui::Button::new(
+                                RichText::new("取消").size(12.5).color(TEXT_SECONDARY),
+                            )
+                            .fill(BG_ELEVATED)
+                            .rounding(Rounding::same(8.0));
+                            if ui.add_sized([68.0, 34.0], cancel_btn).clicked() {
+                                self.confirm_uninstall = false;
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(if self.uninstall_remove_config {
+                                    "⚠ 将卸载 Mod 并删除配置文件与 CustomRadio 目录，请先确保游戏已关闭！"
+                                } else {
+                                    "请先确保游戏已关闭（你的歌单和配置将被安全保留）。"
+                                })
+                                .size(12.0)
+                                .color(ACCENT_AMBER),
+                            );
+                        }
                     });
                 });
             });
@@ -2482,8 +2895,8 @@ mod tests {
 
     #[test]
     fn test_prefer_relative_to_uses_forward_slashes_or_falls_back_to_absolute() {
-        let base = Path::new(r"D:\GTA6\mods");
-        let inside = Path::new(r"D:\GTA6\mods\Radio\cover.png");
+        let base = Path::new(r"C:\Games\Launcher\mods");
+        let inside = Path::new(r"C:\Games\Launcher\mods\Radio\cover.png");
         let outside = Path::new(r"C:\Music\cover.png");
 
         assert_eq!(prefer_relative_to(inside, &[base]), "Radio/cover.png");

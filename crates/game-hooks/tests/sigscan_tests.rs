@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use game_hooks::sigscan::{
     count_matches, find_game_module, is_readable_range, parse_pe64_sections, resolve_rip_rel32,
     scan_bytes, MappedGameModule, Signature,
@@ -373,7 +371,9 @@ fn test_local_game_binary_signatures_match_uniquely() {
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
 
-    let exe_path = Path::new(r"D:\GTA6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe");
+    let Some(exe_path) = std::env::var_os("GTA6_GAME_EXE").map(std::path::PathBuf::from) else {
+        return;
+    };
     if !exe_path.is_file() {
         return;
     }

@@ -1,6 +1,6 @@
 # Architecture Overview (`gta6-custom-radio`)
 
-This document describes the clean-room architecture of **GTA VI Custom Radio** for `game_scarlett_master.exe` (Xbox Series retail build `1.0.2.1`, x86-64 PE64 with ASLR).
+This document describes the clean-room architecture of **GTA VI Custom Radio** for `game_scarlett_master.exe` (build `1.0.2.1`, x86-64 PE64 with ASLR).
 
 ---
 
@@ -11,7 +11,7 @@ flowchart TB
     subgraph Entry["1. Dual-Mode Loader (proxy-libhttpclient)"]
         DLL["DllMain (outside loader lock)"]
         Proxy["Proxy Mode: libHttpClient.GDK.dll\n129-export atomic jump table -> .orig.dll"]
-        Mods["Launcher Mods Mode: gta6_custom_radio.dll\nZero game-root edits (Vodka/Larp mods\\)"]
+        Mods["Launcher Mods Mode: gta6_custom_radio.dll\nZero game-root edits (Launcher mods\\)"]
         DLL -->|is_proxy_filename == true| Proxy
         DLL -->|is_proxy_filename == false| Mods
     end
@@ -24,9 +24,9 @@ flowchart TB
 
     subgraph Hooks["3. Clean-Room RAGE Hooks (game-hooks)"]
         Sig["PE64 VirtualQuery Sigscan\nASLR-safe .text matching"]
-        Sta["StationTableHook\nRepurposes 2 hidden slots only\nLeaves 22 stock stations intact"]
+        Sta["StationTableHook\nPreserves 22 stock + unlocks THE VAULT\nDynamic 0..=2 custom slots"]
         Aud["RadioAudioHook (minhook)\naudMixerSubmix::Mix / MixSubmixOutputs /\nAllocMixBuffers <- rtrb lock-free consumer"]
-        Hud["HudMetadataHook (minhook)\nfwLocalisedString::GetString\n32-slot UTF-8 ring + 2.5s banner + 256x256 cover cache"]
+        Hud["HudMetadataHook (minhook)\nfwLocalisedString + CText + $font7 typography\nScaleform TTDB custom cover GPU bridge"]
         Skip["StockSkipController (direct native calls)\nAddTimeOffset / SeekToTrackTime\n20 Stock Music Stations (excludes WKTT & The Wipe)"]
     end
 
@@ -47,16 +47,17 @@ flowchart TB
 
 ```
 +-----------------------------------------------------------------------+
-|  User Config & GUI                                                    |
+|  All-in-One Desktop Manager & Installer/Uninstaller                   |
+|  - gta6-radio-manager.exe (3.95 MB, egui/eframe Vice Studio Dark)     |
+|  - SHA-256 verified install/uninstall + portable %APPDATA% prefs      |
 |  - custom_radio.toml (UTF-8, BOM-safe, ~1s mtime hot-reload)          |
-|  - gta6-radio-manager.exe (egui/eframe GUI + 1-click deploy)          |
 +-----------------------------------+-----------------------------------+
                                     |
                                     v
 +-----------------------------------------------------------------------+
-|  crates/proxy-libhttpclient (cdylib: 2.96 MB / 3,101,696 bytes)       |
+|  crates/proxy-libhttpclient (cdylib: 2.99 MB / 3,133,952 bytes)       |
 |  - Proxy Mode: libHttpClient.GDK.dll (129 exports -> .orig.dll)       |
-|  - Mods Mode:  gta6_custom_radio.dll (Vodka/Larp mods\ plugin)        |
+|  - Mods Mode:  gta6_custom_radio.dll (Launcher mods\ plugin)          |
 |  - Spawns runtime worker outside Windows loader lock                  |
 +--------+--------------------------+--------------------------+--------+
          |                          |                          |
@@ -68,9 +69,9 @@ flowchart TB
 | - BankManager    |     | - Win32 Key Poll   |     | - StationTableHook|
 | - symphonia/opus |     | - ChordDetector    |     | - RadioAudioHook  |
 | - Hermite 48 kHz |     | - 150ms Debounce   |     | - HudMetadataHook |
-| - rtrb RingBuf   |     | - LB+Dpad Suppress |     | - StockSkipCtrl   |
-| - 256x256 Covers |     +--------------------+     +-------------------+
-+------------------+
+| - rtrb RingBuf   |     | - LB+Dpad Suppress |     | - TTDB Cover GPU  |
+| - 256x256 Covers |     +--------------------+     | - StockSkipCtrl   |
++------------------+                                +-------------------+
 ```
 
 ---
@@ -82,8 +83,8 @@ flowchart TB
 | **`crates/proxy-libhttpclient`** | `cdylib` + `rlib` | Dual-mode entry (`libHttpClient.GDK.dll` 129-export forwarder & `gta6_custom_radio.dll` plugin), config path resolution, structured logger (`CustomRadio\custom_radio.log`), end-to-end runtime controller | 12 tests (`9` unit + `3` PE export tests) |
 | **`crates/radio-core`** | `rlib` | TOML config + 1s `ConfigWatcher`, `StationState` & `BankManager` (`K=2` slot banks), `symphonia` + `opus-decoder` + `HermiteResampler` + `rtrb` audio pipeline, `lofty` metadata, `256×256` RGBA cover processor | 27 tests (`1` unit + `9` audio + `9` config + `1` cover + `7` playlist) |
 | **`crates/input-mapper`** | `rlib` + `input_tester` | Gamepad (`XInput`/`GameInput`) & keyboard/media-key polling, longest-chord-first matching, `150 ms` debounce, window-focus gating, `LB+Dpad*` suppression signaling | 8 integration tests |
-| **`crates/game-hooks`** | `rlib` | `VirtualQuery`-safe PE64 `.text` signature scanner, custom slot activation, lock-free `audMixerSubmix` PCM injection, `fwLocalisedString::GetString` HUD hook, stock 20-station track skip | 27 tests (`5` audio + `8` HUD + `7` sigscan + `7` stock skip) |
-| **`crates/radio-manager`** | `rlib` + GUI bin | `egui`/`eframe` desktop manager (`gta6-radio-manager.exe`) with CJK fonts, track scanner, `256×256` cover preview, shortcut editor, and safe dual-mode deployment | 11 tests (`3` lib + `5` bin + `3` deploy) |
+| **`crates/game-hooks`** | `rlib` | `VirtualQuery`-safe PE64 `.text` signature scanner, dynamic custom slot activation, lock-free `audMixerSubmix` PCM injection, native HUD text + `$font7` typography + Scaleform TTDB cover bridge, stock 20-station track skip | 33 tests (`5` audio + `14` HUD/TTDB + `7` sigscan + `7` stock skip) |
+| **`crates/radio-manager`** | `rlib` + GUI bin | All-in-one `egui`/`eframe` desktop utility (`gta6-radio-manager.exe`) with portable prefs, FIPS 180-4 SHA-256 install/uninstall, CJK fonts, track scanner, cover preview, and shortcut editor | 17 tests (`3` lib + `6` bin + `8` install/uninstall/prefs) |
 
 ---
 
@@ -96,7 +97,7 @@ flowchart TB
    - On the first invocation of any of the **129 generated x64 naked/jump thunks** (`build.rs` + `exports.txt`), `BOOTSTRAP_ONCE` resolves `libHttpClient.GDK.orig.dll` from candidate directories and populates `ORIG_PROCS: [AtomicUsize; 129]`.
    - If `.orig.dll` is missing or invalid PE64, every slot safely routes to `fallback_efail` (`E_FAIL = 0x80004005`) rather than jumping to null.
    - Spawns `gta6-radio-runtime` worker thread to run signature scanning and radio initialization.
-2. **Launcher Mods Mode (`is_proxy_filename == false`, e.g., `gta6_custom_radio.dll` in Vodka/Larp `mods\`)**:
+2. **Launcher Mods Mode (`is_proxy_filename == false`, e.g., `gta6_custom_radio.dll` in a launcher `mods\` folder)**:
    - `DllMain` spawns a short-lived bootstrap thread (`native_mod_thread_proc`) outside the loader lock, initializes logging, and launches `gta6-radio-runtime` without touching `<GameRoot>` at all.
 
 **Configuration Resolution Priority** (`resolve_config_path`):
@@ -114,10 +115,10 @@ Custom station playback uses GTA VI's native audio graph so vehicle cabin reverb
    - `SIG_SUBMIX_MIX` (`audMixerSubmix::Mix`)
    - `SIG_MIX_SUBMIX_OUTPUTS` (`audMixerSubmix::MixSubmixOutputs`)
    - `SIG_ALLOC_SUBMIX_BUFFERS` (`audMixerSubmix::AllocMixBuffers`)
-2. **Submix Discovery & Slot Mapping**:
+2. **Station Preservation & Dynamic Slot Mapping**:
    - `StationTableHook` locates `g_RadioStationManager`, `g_SubmixRegistry`, and `g_MixerDevice` via `.text` RIP-relative signatures (`SIG_RADIO_INIT_CLASS`, `SIG_RADIO_MGR_INIT`, `SIG_RADIO_SUBMIX_INIT`).
-   - Only the 2 repurposed custom/hidden slots (`slot0`, `slot1`) are activated (`HIDDEN_FLAG_BIT` cleared); indices `< 22` (all 22 stock stations) are **never modified**.
-   - Active hardware slots map each active custom slot to its `Radio_M_%d` (music) and `Radio_S_%d` (stereo/submix) IDs.
+   - Indices `< 22` (all 22 stock public stations) are **never modified**; native hidden station `idx = 22` (*THE VAULT*) is unlocked with its original artwork and audio intact.
+   - Independent custom slots (`idx = 23`, `idx = 24`) dynamically activate/deactivate (`0..=2` active slots) as stations are added or removed via hot-reload, mapping each active slot to its `Radio_M_%d` and `Radio_S_%d` submix IDs.
 3. **Real-Time Thread Guarantees**:
    - Decoder worker threads (`AudioPipeline`) decode via `symphonia` / `opus-decoder`, resample to `48,000 Hz` stereo via `HermiteResampler`, and push `i16` interleaved samples into a bounded lock-free **`rtrb` ring buffer** (`144,000` samples = `1.5 s` stereo ≈ `288 KB` per slot).
    - Inside the `minhook` audio callback detours, `AudioConsumer::read_pcm_i16_stereo` performs **zero heap allocations, zero mutex locks, and zero OS syscalls (`VirtualQuery`)**.
@@ -125,21 +126,21 @@ Custom station playback uses GTA VI's native audio graph so vehicle cabin reverb
 
 ---
 
-## 5. `fwLocalisedString::GetString` Native HUD Hook (`HudMetadataHook`)
+## 5. Native HUD Text, `$font7` Typography & Scaleform TTDB Covers (`HudMetadataHook`)
 
-Zero ImGui or DX12 swapchain overlays are drawn. All text metadata flows directly through GTA VI's native localization lookup:
+Zero ImGui or DX12 `Present` swapchain overlays are drawn. Both text metadata and custom cover icons flow directly through GTA VI's native UI pipelines:
 
-1. **Detour Target**: `SIG_LOCALISED_STRING_GET` (`fwLocalisedString::GetString`), reading the GXT2 hash at offset `+0x28` and flags at `+0x2F`.
-2. **Lock-Free 32-Slot UTF-8 Ring Buffers**:
-   - Each of the 2 active custom slots maintains `32` pre-allocated `256`-byte NUL-terminated buffers (`RING_SLOTS = 32`, `FIELD_BUF_BYTES = 256`) for `station`, `title`, `artist_plain`, and `artist_banner`.
-   - Writers serialize on a cold `WRITER_STATE` mutex, advance `(active_idx + 1) % 32`, and publish via `AtomicUsize::store(..., Ordering::Release)`.
-   - The game UI thread performs an L1-cache-friendly atomic hash check and `Acquire` pointer load—zero locks, zero syscalls, zero allocations.
-3. **Locale Sanitization & `2.5 s` Banner Flash**:
-   - Automatically detects Windows CJK UI language via `GetUserDefaultUILanguage` (`is_cjk_lang_id` for Chinese `0x04`, Japanese `0x11`, Korean `0x12`).
-   - On CJK locales, preserves UTF-8 CJK text verbatim; on non-CJK locales, normalizes mode/reload tags (`[顺序]` → `[Seq]`, `[随机]` → `[Shuf]`, `[单曲循环]` → `[Repeat]`, `[已重载]` → `[Reload]`) and replaces unrenderable glyphs safely.
-   - Displays transient `2,500 ms` banners on playback mode changes, hot-reloads, and pauses (`banner_expiry_ms` checked before `artist_banner`).
-4. **Bounded Cover Staging (`< 8 MB` Cache)**:
-   - `upload_slot_cover` validates `256×256` RGBA8 covers (`256 KB` per slot, `512 KB` active across 2 slots, hard cap `2 MB` per slot) and bumps `cover_gen` monotonically without touching D3D12 `Present` or Streamline swapchains (ready for a safe native TXD bridge on Scarlett tiled textures).
+1. **Native Localization & Track Metadata Hooks**:
+   - Detours `fwLocalisedString::GetString` (`SIG_LOCALISED_STRING_GET`), `fwLocalisedString::Resolve` (`SIG_LOCALISED_STRING_RESOLVE`), `CText` lookup, and `GetStationUiInfo` (`SIG_GET_STATION_UI_INFO`) to override station name, song title, and artist hashes live on custom slots while leaving all stock stations untouched.
+   - Each of the 2 active custom slots maintains `32` pre-allocated `256`-byte NUL-terminated UTF-8 ring buffers (`RING_SLOTS = 32`, `FIELD_BUF_BYTES = 256`) published with `Release`/`Acquire` atomics—zero locks, zero syscalls, and zero allocations on the game UI thread.
+2. **Locale Sanitization, `$font7` Typography & `2.5 s` Status Banners**:
+   - Detects Windows CJK UI language via `GetUserDefaultUILanguage` (`is_cjk_lang_id` for Chinese `0x04`, Japanese `0x11`, Korean `0x12`).
+   - Under CJK locales, wraps ASCII/Latin runs in GTA VI's native condensed font tag (`~fo|FontName=$font7~...~fo~`, neutralizing literal `~` and keeping closed tags bounded within 255 bytes) so English track titles and artists match stock Chinese radio bar typography verbatim.
+   - Normalizes multi-artist delimiters (`;`, `/`, `\0`) to `, ` and flashes transient `2,500 ms` status tags on playback mode changes, hot-reloads, and pauses.
+3. **Native Scaleform TTDB Custom Cover Bridge (Zero DX12 `Present` Hooks)**:
+   - `upload_slot_cover` validates `256×256` RGBA8 artwork (`256 KB` per slot, `512 KB` active across 2 slots, hard cap `2 MB` per slot) and bumps `cover_gen` monotonically.
+   - Bridges GTA VI's native UI TTDB texture pipeline via ASLR-safe `.text` signatures (`SIG_GET_STATION_UI_INFO`, `SIG_GET_TTDB_DIMENSIONS`, `SIG_UI_TTDB_START_LOAD`, `SIG_UI_TTDB_POLL_LOAD`, `SIG_UI_TTDB_RELEASE`, `SIG_TTDB_LOOKUP`, `SIG_RESOLVE_TTDB_TEXTURE`, `SIG_CREATE_GRC_TEXTURE`, `SIG_WRAP_GRC_TEXTURE_FOR_SCALEFORM`).
+   - Lazily uploads dirty cover generations on the Scaleform render path via native `CreateGrcTexture` and wraps the native `grcTexture` directly for Scaleform without hooking D3D12 `Present`, `ResizeBuffers`, or Streamline swapchains.
 
 ---
 
@@ -166,10 +167,10 @@ When the player is tuned to a stock station (`active_slot.is_none()`), `StockSki
 
 | Resource / Invariant | Budget / Rule | Measured / Enforced Implementation |
 | :--- | :--- | :--- |
-| **Proxy / Mod DLL Size** | `< 4 MB` | **`3,101,696` bytes (`2.96 MB`)** via `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"` |
+| **Proxy / Mod DLL Size** | `< 4 MB` | **`3,133,952` bytes (`2.99 MB`)** via `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"` |
 | **System RAM Footprint** | `< 30 MB` | Ring buffers `~288 KB × 2 = ~576 KB`; HUD ring `32 × 256 B × 4 × 2 ≈ 64 KB`; single active decoder per slot |
 | **Cover Texture Cache** | `< 8 MB` | `256×256×4 = 256 KB` per slot (`512 KB` for 2 slots); hard reject above `2 MB` per slot |
 | **Gameplay CPU Load** | `< 0.5%` | Lock-free `rtrb` reads on audio thread; idle condvar sleep when paused; `50 ms` input poll; `1 s` mtime stat |
-| **DX12 / Swapchain Safety** | **Zero `Present` Hooks** | No D3D12 `Present`, `ResizeBuffers`, or Streamline hooks — zero FPS/frame-gen or 8 GB VRAM regression |
+| **DX12 / Swapchain Safety** | **Zero `Present` Hooks** | No D3D12 `Present`, `ResizeBuffers`, or Streamline hooks — zero FPS/frame-gen or VRAM swapchain regression |
 | **Stock Stations & Saves** | **100% Untouched** | Never modifies `audio.rpf`, never alters stock station indices `< 22`, never writes custom IDs to game saves |
 | **ASLR & Version Safety** | **Fail-Safe Passthrough** | Every `.text` signature checks `VirtualQuery` committed executable bounds; mismatch aborts hooks cleanly |

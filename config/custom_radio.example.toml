@@ -1,5 +1,5 @@
 # GTA VI Custom Radio configuration (UTF-8, BOM-safe, live hot-reloaded every ~1s)
-# Place this file next to game_scarlett_master.exe as `custom_radio.toml`.
+# Place this file in your launcher mods/ folder (or next to game_scarlett_master.exe) as `custom_radio.toml`.
 
 enabled = true
 log_level = "info"          # error | warn | info | debug

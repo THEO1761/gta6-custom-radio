@@ -9,95 +9,74 @@
 
 A **100% clean-room, open-source, MIT-licensed** native custom radio and universal track-skipping mod for **GTA VI (`game_scarlett_master.exe`, v1.0.2.1)** written in Rust.
 
-Stream your own local music stations through GTA VI's native vehicle/on-foot audio pipeline with native HUD metadata, live playlist bank switching, and track skipping across both custom stations and all **20 stock music stations**—with **zero extra overlays**, **zero `audio.rpf` edits**, and **zero DX12 `Present` hooks**.
+Stream your own local music stations directly through GTA VI's native vehicle/on-foot audio mixer with **native HUD station/song/artist metadata**, **native Scaleform custom cover artwork**, **live playlist bank switching**, and **universal track skipping** across both custom stations and all **20 stock music stations**—with **zero extra overlays**, **zero `audio.rpf` edits**, and **zero DX12 `Present` hooks**.
 
 ---
 
 ## Features
 
-- **Dual-Mode Distribution (Zero-Edit Mods or Universal Proxy)**:
-  - **Launcher Mods Mode** (`gta6_custom_radio.dll`): Drop straight into Vodka / Larp `mods\` with **zero edits to the game root directory**.
-  - **Game Root Proxy Mode** (`libHttpClient.GDK.dll`): Transparent **129-export** proxy DLL compatible with LarpCity, Darner, ReVIctory, VIctory, and standalone launches.
-- **Unlimited Custom Stations via Live Bank Switching**:
-  - Maps user playlists onto GTA VI's 2 repurposed secret/unlockable radio slots per bank (`SLOT_COUNT = 2`), leaving all **22 stock public stations** untouched.
-  - Switch banks live in-game (`Next Bank` / `Prev Bank`) to cycle through as many `[[stations]]` playlists as you want.
+- **All-in-One Desktop App (`gta6-radio-manager.exe`)**:
+  - Visual **Vice Studio Dark** desktop utility for one-click **Install / Update / Safe Uninstall**, directory picking (remembers your path in `%APPDATA%\GTA6CustomRadio\`), playlist & cover art editing, live track tag search, and shortcut remapping—no scripts or manual TOML editing required.
+- **Dual-Mode Deployment (Zero-Edit Mods or Universal Proxy)**:
+  - **Launcher Mods Mode (Recommended)** (`gta6_custom_radio.dll`): Drops straight into any launcher's `mods\` folder (such as Vodka / Larp) with **zero edits to the game root directory**.
+  - **Game Root Proxy Mode** (`libHttpClient.GDK.dll`): Transparent **129-export** proxy DLL compatible with third-party launchers and standalone launches. Automatically creates a single-shot `libHttpClient.GDK.orig.dll` backup with **FIPS 180-4 SHA-256 verification** on install and byte-for-byte restore on uninstall.
+- **All 22 Stock Stations Preserved + Hidden Station Unlocked + Unlimited Custom Banks**:
+  - Leaves all **22 stock public stations** untouched and unlocks the native hidden station ***THE VAULT*** with its original artwork and audio intact.
+  - Dynamically syncs **0–2 active custom radio slots** per bank (`SLOT_COUNT = 2`) as you add or delete stations, with live in-game bank switching (`Next Bank` / `Prev Bank`) for unlimited `[[stations]]` playlists.
 - **7 Audio Formats & Lock-Free 48 kHz Native DSP Injection**:
   - Decodes `.mp3`, `.flac`, `.wav`, `.ogg`, `.m4a`, `.aac`, and `.opus` via `symphonia` + pure-Rust `opus-decoder` with `HermiteResampler` targeting `48 kHz` stereo PCM and `20 ms` micro-fades.
   - Injects audio directly into RAGE `audMixerSubmix` (`Radio_M_*` / `Radio_S_*`), preserving vehicle cabin reverb, 3D vehicle-exit attenuation, on-foot earbuds, and dialogue auto-ducking.
+- **Native HUD Metadata, Typography & Scaleform Custom Cover Art**:
+  - Displays live **station name**, **song title**, **artist** (with multi-artist `, ` normalization), and `2.5 s` transient status tags (`[Shuf]`/`[随机]`, `[Seq]`/`[顺序]`, `[Rep1]`/`[单曲循环]`, `[Paused]`, `[Reload]`/`[已重载]`) directly inside GTA VI's native radio bar via lock-free 32-slot UTF-8 ring buffers.
+  - Automatically applies GTA VI's native condensed `$font7` typography (`~fo|FontName=$font7~...~fo~`) to Latin text under CJK locales to match stock radio typography.
+  - Loads `.png`, `.jpg`, `.jpeg`, `.bmp`, and `.webp` station artwork (auto-detecting `icon.*`, with a Rockstar-style monochrome fallback), normalizes to `256×256` RGBA, and uploads natively into GTA VI's Scaleform TTDB pipeline (`CreateGrcTexture` / `ResolveTtdbTexture`)—**zero DX12 `Present` or swapchain hooks**.
 - **Universal Track Skipping (Custom + 20 Stock Music Stations)**:
   - **Custom Stations**: Next track, Previous track (256-entry shuffle history), Pause/Resume, and Mode Cycle (`shuffle` / `sequential` / `repeat_one`).
   - **20 Stock Music Stations**: Native Next Track (`AddTimeOffset`) and clean Current-Track Restart (`SeekToTrackTime(0.0)`) on Previous Track.
   - **2 Talk Stations (*WKTT*, *The Wipe*)**: Automatically excluded from skipping so talk shows are never disrupted.
-- **Native HUD Integration & Cover Staging**:
-  - Overrides custom station names live in native `fwLocalisedString::GetString` (`slot.name_hash`) via lock-free 32-slot UTF-8 ring buffers with automatic Windows CJK UI language detection and Latin fallback.
-  - Stages track title, artist, and `2.5 s` transient status tags (`[Shuf]`/`[随机]`, `[Seq]`/`[顺序]`, `[Rep1]`/`[单曲循环]`, `[Paused]`, `[Reload]`/`[已重载]`) in `HudMetadataHook` (ready once per-track GXT2 hashes are mapped).
-  - Loads and normalizes station artwork (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, auto-detecting `icon.*`) to `256×256` RGBA with a Rockstar-style monochrome fallback (staged in `< 8 MB` RAM pending a future Scarlett TXD bridge; zero DX12 `Present` hooks).
-- **Live ~1s Hot-Reload & Companion Desktop GUI**:
-  - Edits to `custom_radio.toml` (UTF-8, BOM-safe) hot-reload automatically within ~1 second without restarting the game.
-  - Includes **`gta6-radio-manager.exe`**, a standalone `egui` visual manager for configuring playlists, previews, shortcuts, and one-click deployment.
-- **Lean Resource Footprint**:
-  - Proxy/Mod DLL: **`2.96 MB`** (`3,101,696` bytes, `< 4 MB` budget)
-  - System RAM: `< 30 MB` | Cover Cache: `< 8 MB` (`512 KB` typical) | Gameplay CPU: `< 0.5%`
+- **Live ~1s Hot-Reload & Lean Resource Footprint**:
+  - Edits to `custom_radio.toml` (UTF-8, BOM-safe) hot-reload automatically within ~1 second while the game is running.
+  - Mod / Proxy DLL: **`2.99 MB`** (`3,133,952` bytes, `< 4 MB` budget)
+  - System RAM: `< 30 MB` | Cover Texture Cache: `< 8 MB` (`512 KB` typical) | Gameplay CPU: `< 0.5%`
 
 ---
 
-## Installation
+## Quick Start (Install, Configure & Uninstall)
 
-You can install via the safe PowerShell scripts in [`tools/`](tools/install.ps1) (compatible with **Windows PowerShell 5.1+**), via the **`gta6-radio-manager.exe`** GUI, or manually.
+### 1. Download & Launch the Manager
 
-### Mode A: Launcher Mods Folder (Recommended — Zero Game Root Edits)
+Download the latest release archive containing:
+- `gta6-radio-manager.exe` (all-in-one Installer / Uninstaller & Station Manager)
+- `gta6_custom_radio.dll` (the native Mod / Proxy DLL)
 
-Ideal for Vodka / Larp launchers that automatically load native `.dll` plugins from a `mods\` folder.
+Extract both files to any convenient folder on your PC and double-click **`gta6-radio-manager.exe`**.
 
-**Automated (PowerShell):**
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\install.ps1 -ModsDir "D:\GTA6\lau\GAMER520\vodka-v0.5.5\mods"
-```
-*(Pass `-DllPath <path>` if deploying a pre-built release DLL from outside `target\release\`.)*
+### 2. One-Click Install (`安装与卸载` Tab)
 
-This installs:
-- `<ModsDir>\gta6_custom_radio.dll`
-- `<ModsDir>\custom_radio.toml` *(seeded from [`config/custom_radio.example.toml`](config/custom_radio.example.toml) only if absent)*
-- `<ModsDir>\CustomRadio\install_receipt.json`
+On first launch, the manager opens directly to the **安装与卸载 (Install & Uninstall)** tab:
 
-**Uninstall (Mods Mode):**
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\uninstall.ps1 -ModsDir "D:\GTA6\lau\GAMER520\vodka-v0.5.5\mods"
-```
-*(Your `custom_radio.toml` and `CustomRadio\` playlists are preserved by default. Add `-RemoveConfig` to delete them as well.)*
+1. **Choose an Installation Mode**:
+   - **Mode A — Launcher `mods/` Folder (Recommended)**: Zero edits to your game root directory. Works with launchers that auto-load native `.dll` plugins from a `mods\` folder.
+   - **Mode B — Game Root Proxy (`libHttpClient.GDK.dll`)**: Works with any launcher or standalone launch. Validates `game_scarlett_master.exe` + stock `libHttpClient.GDK.dll`, creates a **single-shot backup** `libHttpClient.GDK.orig.dll` (never overwritten on updates), and records its SHA-256 in `CustomRadio\install_receipt.toml`.
+2. **Pick Your Target Directory**: Click **选择目录... (Browse...)** and select your launcher's `mods` folder (Mode A) or your GTA VI game root directory (Mode B). Your choice is saved automatically in `%APPDATA%\GTA6CustomRadio\manager_prefs.toml`.
+3. **Click `一键安装 / 更新 Mod` (Install / Update Mod)**: Close the game first, then click the gold button. This deploys the DLL, initializes `custom_radio.toml` only if absent (never overwriting existing playlists), and records the SHA-256 installation receipt.
 
-### Mode B: Game Root Proxy (`libHttpClient.GDK.dll`)
+### 3. Configure Stations, Covers & Shortcuts
 
-Works across **LarpCity, Darner, ReVIctory, VIctory**, and standalone launches by transparently forwarding all **129 named exports** to the backed-up stock DLL.
+- Switch to **电台频道 (Stations)** to add stations, select local music folders, set custom cover images (`.png` / `.jpg` / `.bmp` / `.webp`), search scanned track tags, and adjust per-station playback mode and volume.
+- Switch to **快捷键与设置 (Controls & Settings)** to customize master volume, log level, global media keys, and gamepad/keyboard shortcuts.
+- Click the green **`保存并热重载` (Save & Hot-Reload)** button in the top-right corner. If GTA VI is already running, changes apply automatically within ~1 second!
 
-**Automated (PowerShell):**
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\install.ps1 -GameDir "D:\GTA6\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
-```
+### 4. Safe One-Click Uninstall
 
-Safety guarantees of [`tools/install.ps1`](tools/install.ps1):
-1. Verifies both `game_scarlett_master.exe` and stock `libHttpClient.GDK.dll` exist in `-GameDir`.
-2. Creates a **single-shot backup** `libHttpClient.GDK.orig.dll` and records its SHA-256 + timestamp in `CustomRadio\install_receipt.json`.
-3. **Never overwrites an existing `libHttpClient.GDK.orig.dll`** on upgrades or re-runs, preserving the original backup and SHA-256 receipt.
-4. Seeds `custom_radio.toml` and `CustomRadio\` only if absent.
+Close the game, open the **安装与卸载 (Install & Uninstall)** tab, and click **`安全卸载 Mod`** → **`确认立即卸载`**:
+- **Launcher Mods Mode**: Removes `gta6_custom_radio.dll` cleanly without touching your game root directory.
+- **Game Root Proxy Mode**: Verifies `libHttpClient.GDK.orig.dll` against its recorded SHA-256, restores stock `libHttpClient.GDK.dll`, re-verifies the restored SHA-256 byte-for-byte, and only then removes `.orig.dll`.
+- Your `custom_radio.toml` and `CustomRadio\` playlists are **preserved by default** (toggle the cleanup switch only if you want them deleted too).
 
-**Uninstall (Proxy Mode):**
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\uninstall.ps1 -GameDir "D:\GTA6\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
-```
-Verifies `libHttpClient.GDK.orig.dll` against `install_receipt.json`, restores the stock `libHttpClient.GDK.dll`, confirms the restored SHA-256 matches byte-for-byte, and only then removes `.orig.dll` (preserving your config and playlists unless `-RemoveConfig` is passed).
-
----
-
-## Companion GUI: `gta6-radio-manager.exe`
-
-Run `target\release\gta6-radio-manager.exe` (`3.88 MB`) for visual configuration without editing TOML by hand:
-
-1. **Choose Deployment Mode**: Toggle between **Native Mods Folder** (`gta6_custom_radio.dll`) and **Game Root Proxy** (`libHttpClient.GDK.dll` with automatic one-shot `.orig.dll` backup), then pick or auto-detect your Vodka `mods\` or `<GameRoot>` folder.
-2. **Manage Stations & Banks**: Add, remove, enable/disable, or reorder custom stations. Each pair of enabled stations maps cleanly to Slot 1 / Slot 2 of a bank (`Bank 1`, `Bank 2`, …).
-3. **Audio Folders, Tags & Cover Art**: Pick local music folders, scan supported tracks with live artist/title tag preview, preview `256×256` station covers (or monochrome fallbacks), and set per-station playback mode (`shuffle` / `sequential` / `repeat_one`) and volume (`0.0–2.0`).
-4. **Global Settings & Keybindings**: Adjust `master_volume`, `log_level`, `global_media_keys`, and all gamepad/keyboard shortcuts (with one-click reset to defaults).
-5. **Save & Deploy**: Saves `custom_radio.toml` (auto hot-reloaded if the game is already running) and deploys the mod DLL in one click.
+> **Manual Installation (Optional)**:
+> - **Mods Mode**: Copy `gta6_custom_radio.dll` and [`config/custom_radio.example.toml`](config/custom_radio.example.toml) (renamed to `custom_radio.toml`) into `<LauncherModsDir>\`.
+> - **Proxy Mode**: Back up `<GameRoot>\libHttpClient.GDK.dll` to `<GameRoot>\libHttpClient.GDK.orig.dll`, then copy `gta6_custom_radio.dll` as `<GameRoot>\libHttpClient.GDK.dll` alongside `custom_radio.toml`.
 
 ---
 
@@ -120,8 +99,8 @@ default_mode = "shuffle"
 [[stations]]
 id = "night_drive"
 name = "Night Drive FM"
-folder = "CustomRadio/NightDrive"
-icon = ""
+folder = "CustomRadio/NightDrive"   # Relative to config dir, or any absolute path
+icon = ""                           # Optional .png/.jpg/.bmp/.webp; auto-detects icon.*
 mode = "shuffle"
 volume = 1.0
 enabled = true
@@ -131,7 +110,7 @@ enabled = true
 
 ## Default Controls
 
-Hold **D-Pad Left** (radio wheel hold) + action button on controller to avoid weapon-wheel (`LB`/`L1`) conflicts:
+Hold **D-Pad Left** (radio wheel hold) + action button on controller to avoid both weapon-wheel (`LB`/`L1`) and next-station (`RB`/`R1`) conflicts:
 
 | Action | Xbox / GameInput | DualSense | Keyboard / Media Key |
 | :--- | :--- | :--- | :--- |
@@ -152,7 +131,7 @@ Full remapping reference, token aliases, and `LB+Dpad*` notes: [`docs/controls.m
 
 - **100% Clean-Room & MIT-Licensed**: Every line of code in this repository is original Rust source under the [MIT License](LICENSE). Zero code or assets were copied or decompiled from closed-source third-party mods.
 - **No Copyrighted Assets**: No audio files, game binaries, or proprietary textures are bundled.
-- **Safe & Non-Destructive**: Never modifies `audio.rpf`, never touches your 22 stock public stations, never alters save files, and never hooks D3D12 `Present` or Streamline swapchains.
+- **Safe & Non-Destructive**: Never modifies `audio.rpf`, never alters the 22 stock public stations, never writes custom IDs into save files, and never hooks D3D12 `Present` or Streamline swapchains.
 - **Safe Fallback**: If an unexpected game build is detected during ASLR signature scanning, hooks abort cleanly and the proxy acts as a transparent passthrough without crashing.
 
 ---
@@ -162,18 +141,22 @@ Full remapping reference, token aliases, and `LB+Dpad*` notes: [`docs/controls.m
 **Prerequisites**: Windows 10/11 x64, [Rust stable](https://rustup.rs/) (`x86_64-pc-windows-msvc`), and Visual Studio Build Tools (MSVC linker & Windows SDK).
 
 ```powershell
-# 1. Verify formatting, lints, and full offline test suite (85 tests)
+# 1. Verify formatting, lints, and full offline test suite (97 tests)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 2. Build optimized LTO release binaries
+# 2. (Optional) Run signature uniqueness tests against your own local game executable
+$env:GTA6_GAME_EXE = "C:\Path\To\GTA6\game_scarlett_master.exe"
+cargo test -p game-hooks
+
+# 3. Build optimized LTO release binaries
 cargo build --release --workspace
 ```
 
 Release outputs:
-- `target\release\proxy_libhttpclient.dll` — `3,101,696` bytes (`2.96 MB`, renameable to `libHttpClient.GDK.dll` or `gta6_custom_radio.dll`)
-- `target\release\gta6-radio-manager.exe` — `4,071,424` bytes (`3.88 MB`, companion GUI manager)
+- `target\release\proxy_libhttpclient.dll` — `3,133,952` bytes (`2.99 MB`, renameable to `gta6_custom_radio.dll` or `libHttpClient.GDK.dll`)
+- `target\release\gta6-radio-manager.exe` — `4,144,128` bytes (`3.95 MB`, all-in-one GUI installer, uninstaller & station manager)
 
 ---
 

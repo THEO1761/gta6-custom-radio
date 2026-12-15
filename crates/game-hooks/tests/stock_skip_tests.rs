@@ -1,7 +1,6 @@
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 use std::sync::Mutex;
 
 use game_hooks::audio_hook::HookError;
@@ -484,7 +483,9 @@ fn test_stock_skip_install_and_active_tuned_station_info() {
 
 #[test]
 fn test_stock_skip_signatures_match_uniquely_on_local_binary() {
-    let exe_path = Path::new(r"D:\GTA6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe");
+    let Some(exe_path) = std::env::var_os("GTA6_GAME_EXE").map(std::path::PathBuf::from) else {
+        return;
+    };
     if !exe_path.is_file() {
         return;
     }

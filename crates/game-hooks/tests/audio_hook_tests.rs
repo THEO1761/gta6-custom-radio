@@ -179,7 +179,9 @@ fn test_pcm_mix_helper_passthrough_for_stock_station_and_substitutes_custom_slot
 
 #[test]
 fn test_audio_signatures_unique_in_local_binary() {
-    let exe_path = Path::new(r"D:\GTA6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe");
+    let Some(exe_path) = std::env::var_os("GTA6_GAME_EXE").map(std::path::PathBuf::from) else {
+        return;
+    };
     if !exe_path.is_file() {
         return;
     }

@@ -4,6 +4,7 @@
 *.rpf
 game_scarlett_master.exe
 .superpowers/
+/docs/superpowers/
 custom_radio/
 stations/
 user_audio/

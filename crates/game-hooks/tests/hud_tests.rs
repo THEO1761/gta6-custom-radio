@@ -1,7 +1,6 @@
 use core::ffi::{c_char, CStr};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -178,7 +177,9 @@ fn test_status_banner_formats_and_expires_after_2500ms() {
 
 #[test]
 fn test_localised_string_get_signature_unique_in_local_binary() {
-    let exe_path = Path::new(r"D:\GTA6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe");
+    let Some(exe_path) = std::env::var_os("GTA6_GAME_EXE").map(std::path::PathBuf::from) else {
+        return;
+    };
     if !exe_path.is_file() {
         return;
     }

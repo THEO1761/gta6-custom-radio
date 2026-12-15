@@ -575,7 +575,7 @@ mod tests {
         assert!(is_proxy_filename(Path::new("libhttpclient.gdk.dll")));
         assert!(is_proxy_filename(Path::new("LIBHTTPCLIENT.GDK.DLL")));
         assert!(!is_proxy_filename(Path::new(
-            r"D:\vodka\mods\gta6_custom_radio.dll"
+            r"C:\Games\Launcher\mods\gta6_custom_radio.dll"
         )));
         assert!(!is_proxy_filename(Path::new("libHttpClient.GDK.orig.dll")));
         assert!(!is_proxy_filename(Path::new("")));

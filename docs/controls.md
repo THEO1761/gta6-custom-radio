@@ -29,32 +29,32 @@ Hold **D-Pad Left (`DpadLeft`)** + action button on your controller to control p
 
 ## 2. Why `DpadLeft+*` Defaults & `LB+Dpad*` Notes
 
-### Why `DpadLeft+*` Is the Default (为什么默认改为 `DpadLeft+*`)
-- In GTA, **holding `LB` (`L1`)** opens the **weapon wheel** on foot or triggers **drive-by aim/fire** inside vehicles, which conflicts with radio control chords if bound to `LB+*`.
-- **Holding `DpadLeft`** is GTA's native radio control modifier, making `DpadLeft+RB`, `DpadLeft+X`, `DpadLeft+Y`, and `DpadLeft+RS` natural and conflict-free while driving or on foot.
-- 在 GTA 中，**`LB`（`L1`）** 在步行时用于打开武器轮盘、在载具内用于车内瞄准，容易与电台快捷键冲突；而 **`DpadLeft`（十字键左）** 正是原生电台切换键，组合键体验更顺手且无按键冲突。
+### Why `DpadLeft+*` Is the Default (为什么默认采用 `DpadLeft+*`)
+- In GTA VI, **holding `LB` (`L1`)** opens the **weapon wheel** on foot or triggers **drive-by aim/fire** inside vehicles, and **tapping `RB` (`R1`)** while holding `DpadLeft` switches to the next radio station.
+- **Holding `DpadLeft`** is GTA VI's native radio wheel hold, making `DpadLeft+B`, `DpadLeft+X`, `DpadLeft+Y`, `DpadLeft+RT`, and `DpadLeft+LT` natural and conflict-free while driving or on foot.
+- 在 GTA VI 中，**`LB`（`L1`）** 对应武器轮盘/车内瞄准，而按住 `DpadLeft` 时按 **`RB`（`R1`）** 会直接切换到下一个电台；因此默认采用 **`DpadLeft` + `B / X / Y / RT / LT`**，切歌顺手且零按键冲突。
 
 ### Using `LB+Dpad*` Manually (`LB+Dpad*` 注意事项)
 If you deliberately configure a gamepad chord combining `LB` (`L1`) with any D-Pad direction (for example `next_track_pad = "LB+DpadRight"`):
 - `input-mapper` automatically sets `suppresses_dpad = true` on that `PadBinding` (`GameInputSuppressor::should_suppress_dpad`), signaling that native D-Pad navigation should be suppressed while that chord is held.
 - However, `LB` itself still remains bound to the game's weapon/aim action unless handled by your controller profile. Use `DpadLeft+*` unless you specifically prefer `LB+Dpad*` (such as with a remapped controller profile).
-- Note also that **3-button chords** (like `DpadLeft+RB+Y`) always take **longest-chord priority** over **2-button chords** (like `DpadLeft+RB` or `DpadLeft+Y`), and a **150 ms debounce** (`DEBOUNCE_MS = 150`) prevents accidental double-triggers.
+- Note also that **3-button chords** (like `DpadLeft+B+Y`) always take **longest-chord priority** over **2-button chords** (like `DpadLeft+B` or `DpadLeft+Y`), and a **150 ms debounce** (`DEBOUNCE_MS = 150`) prevents accidental double-triggers.
 
 ---
 
 ## 3. Customizing Bindings in `custom_radio.toml`
 
-Edit the `[controls]` table in `custom_radio.toml` (or use `gta6-radio-manager.exe` → **全局设置与快捷键** tab). Changes reload automatically within ~1 second while the game runs.
+Edit the `[controls]` table in `custom_radio.toml` (or use `gta6-radio-manager.exe` → **快捷键与设置** tab). Changes reload automatically within ~1 second while the game runs.
 
 ```toml
 [controls]
-next_track_pad = "DpadLeft+RB"
+next_track_pad = "DpadLeft+B"
 prev_track_pad = "DpadLeft+X"
 pause_pad = "DpadLeft+Y"
-cycle_mode_pad = "DpadLeft+RS"
-next_bank_pad = "DpadLeft+RB+Y"
+cycle_mode_pad = "DpadLeft+RT"
+next_bank_pad = "DpadLeft+B+Y"
 prev_bank_pad = "DpadLeft+X+Y"
-hot_reload_pad = "DpadLeft+View"
+hot_reload_pad = "DpadLeft+LT"
 toggle_master_pad = ""            # Leave empty "" to disable gamepad binding
 
 # Keyboard bindings accept either a single string ("Ctrl+]") or an array (["Ctrl+]", "MediaNext"])
