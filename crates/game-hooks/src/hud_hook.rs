@@ -32,6 +32,22 @@ const LOCALISED_STRING_PTR_OFFSET: usize = 0x10;
 const LOCALISED_STRING_HASH_OFFSET: usize = 0x28;
 const LOCALISED_STRING_FLAGS_OFFSET: usize = 0x2F;
 const INNER_TRACK_HASH_CALL_OFFSET: usize = 0x86;
+const RESOLVE_TTDB_WRAP_CALL_OFFSET: usize = 0x7B;
+const SCALEFORM_LOADER_TEX_MGR_OFFSET: usize = 0x18;
+const SCALEFORM_MOVIE_ID_OFFSET: usize = 0x10;
+const INVALID_TXD_SLOT: u32 = 0x003F_FFFF;
+
+/// `DXGI_FORMAT_R8G8B8A8_UNORM` (`28` / `0x1C`), matching RAGE 9's downloaded UI RGBA8 textures
+/// (`0x0249BFFD` in v1.0.2.1) and [`CoverImage::rgba`] byte order.
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: u8 = 28;
+
+/// Collision-free 64-bit base sentinel TTDB hashes for custom slot cover icons (`slot 0..2`).
+/// Low 32 bits carry the non-zero cover upload generation so Scaleform invalidates its cache on reload.
+pub const CUSTOM_COVER_HASH_BASES: [u64; MAX_CUSTOM_SLOTS] =
+    [0xC057_C001_0000_0000, 0xC057_C002_0000_0000];
+
+/// Upper 32-bit prefix mask distinguishing custom cover TTDB hashes from stock `ttdb_ui.ttpf` entries.
+pub const CUSTOM_COVER_HASH_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 
 /// Collision-free base sentinel GXT2 hashes for custom slot track titles (`slot 0..2`).
 /// Low 8 bits rotate on each display update so RAGE UI label caches invalidate immediately.
@@ -145,6 +161,79 @@ pub const SIG_GET_TEXT_BY_HASH_LOCKED: Signature = Signature {
     known_rva_v1021: 0x010F_BF80,
 };
 
+/// Verified clean-room `.text` signature for Scaleform's `ResolveTtdbTexture` (`0x04037A10` in
+/// v1.0.2.1), which resolves a 64-bit `ttdb_ui` hash (`StationUiEntry.field_08` when `field_10 == 0`)
+/// into a Scaleform image resource via `WrapGrcTextureForScaleform` (`+0x7B` -> `0x04036F20`).
+pub const SIG_RESOLVE_TTDB_TEXTURE: Signature = Signature {
+    bytes: &[
+        0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC1,
+        0x4D, 0x89, 0xCE, 0x4C, 0x89, 0xC6, 0x48, 0x89, 0xD3, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x48,
+        0x85, 0xC0, 0x74, 0x60, 0x0F, 0xB7, 0x40, 0x06, 0x48, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00,
+        0xC1, 0xE0, 0x04,
+    ],
+    mask: b"xxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxx????xxx",
+    known_rva_v1021: 0x0403_7A10,
+};
+
+/// Verified clean-room `.text` signature for the `call DoesTtdbTextureExist` site (`0x044BDCC4`
+/// in v1.0.2.1, native `0xD1ACB47F05307118`), whose `E8 rel32` target resolves to `0x044F7000`.
+pub const SIG_CALL_DOES_TTDB_EXIST: Signature = Signature {
+    bytes: &[
+        0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x4E, 0x08, 0x0F, 0xB6, 0xC0, 0x48, 0x89, 0x01,
+        0x48, 0x89, 0xF9, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xE9, 0x00, 0x00, 0x00, 0x00, 0x48,
+        0x8B, 0x06, 0x48, 0xB9, 0x18, 0x71, 0x30, 0x05, 0x7F, 0xB4, 0xAC, 0xD1, 0x48, 0x89, 0x08,
+    ],
+    mask: b"x????xxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxxxxx",
+    known_rva_v1021: 0x044B_DCC4,
+};
+
+/// Verified clean-room `.text` signature for `InitGrcTextureDesc` (`0x0501F4A0` in v1.0.2.1),
+/// a pure leaf initializer populating RAGE 9's 14-byte `grcTextureDesc`.
+pub const SIG_INIT_GRC_TEXTURE_DESC: Signature = Signature {
+    bytes: &[
+        0x56, 0x53, 0x44, 0x0F, 0xB7, 0x5C, 0x24, 0x50, 0x8A, 0x44, 0x24, 0x40, 0x44, 0x8A, 0x54,
+        0x24, 0x58, 0x8A, 0x5C, 0x24, 0x38, 0x40, 0x8A, 0x74, 0x24, 0x48, 0x66, 0x44, 0x89, 0x01,
+        0x44, 0x0F, 0xB6, 0xC2, 0x66, 0x44, 0x89, 0x49, 0x02, 0x88, 0x41, 0x09, 0x40, 0x88,
+    ],
+    mask: b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    known_rva_v1021: 0x0501_F4A0,
+};
+
+/// Verified clean-room `.text` signature for `CreateGrcTexture` (`0x0034BEB0` in v1.0.2.1),
+/// which allocates GPU tiled memory, tiles linear CPU pixels, and builds the D3D12 SRV descriptor.
+pub const SIG_CREATE_GRC_TEXTURE: Signature = Signature {
+    bytes: &[
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC,
+        0x68, 0x49, 0x89, 0xCC, 0x48, 0x89, 0xD1, 0x44, 0x89, 0xCB, 0x45, 0x89, 0xC7, 0x48, 0x89,
+        0xD7, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x0F, 0x84, 0xEC, 0x01, 0x00, 0x00,
+    ],
+    mask: b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxx",
+    known_rva_v1021: 0x0034_BEB0,
+};
+
+/// Verified clean-room `.text` signature for `DeferredReleaseGrcTexture` (`0x00BFB010` in v1.0.2.1),
+/// which enqueues a `grcTexture*` onto RAGE 9's thread-safe GPU-frame-synced deferred release ring.
+pub const SIG_DEFERRED_RELEASE_GRC_TEXTURE: Signature = Signature {
+    bytes: &[
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00,
+        0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xC0, 0x25, 0xFF,
+        0x0F, 0x00, 0x00, 0x3B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x74, 0x24,
+    ],
+    mask: b"xxxxxxxxxxx????x????xx????xxxxxxxxx????xx",
+    known_rva_v1021: 0x00BF_B010,
+};
+
+#[repr(C, align(16))]
+struct GrcTextureDataParams {
+    linear_pixels: *const u8,
+    linear_size: u64,
+    tiled_pixels: *const u8,
+    tiled_size: u64,
+    flags_u32: u32,
+    flag_u8: u8,
+    _pad: [u8; 3],
+}
+
 type LocalisedStringGetFn = unsafe extern "C" fn(*mut u8, u8) -> *const c_char;
 type LocalisedStringResolveFn = unsafe extern "C" fn(*mut u8, *const c_char);
 type CTextGetByHashFn = unsafe extern "C" fn(*mut u64, u32, u8) -> *const c_char;
@@ -152,6 +241,54 @@ type GetTrackHashFn = unsafe extern "C" fn(*const c_void) -> u32;
 type TrackHashInnerFn = unsafe extern "C" fn(*mut u32, *const c_void);
 type GetStationUiInfoFn = unsafe extern "C" fn(u32, *mut u8);
 type GetTextByHashLockedFn = unsafe extern "C" fn(u32, u8) -> *const c_char;
+type ResolveTtdbTextureFn =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *const [f32; 4]) -> *mut c_void;
+type WrapGrcTextureForScaleformFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    u32,
+    u32,
+    u64,
+    *const [f32; 4],
+) -> *mut c_void;
+type DoesTtdbExistFn = unsafe extern "C" fn(u64) -> u8;
+type InitGrcTextureDescFn = unsafe extern "C" fn(*mut [u8; 16], u8, u32, u32, u32, u8, u8, u32, u8);
+type CreateGrcTextureFn = unsafe extern "C" fn(
+    *const c_char,
+    *const [u8; 16],
+    u8,
+    u32,
+    *const GrcTextureDataParams,
+    u32,
+    u8,
+    *const [u8; 16],
+    *const u32,
+    *mut c_void,
+) -> *mut c_void;
+type DeferredReleaseGrcTextureFn = unsafe extern "C" fn(*mut c_void);
+
+/// Builds the rotating 64-bit custom cover TTDB hash for `slot` (`0..2`) and non-zero `cover_gen`.
+pub fn custom_cover_ttdb_hash(slot: usize, cover_gen: u64) -> Option<u64> {
+    let &base = CUSTOM_COVER_HASH_BASES.get(slot)?;
+    if cover_gen == 0 {
+        return None;
+    }
+    let low = (cover_gen & 0xFFFF_FFFF).max(1);
+    Some(base | low)
+}
+
+/// Returns the custom slot index (`0..2`) if `hash` belongs to our synthetic custom cover hash space.
+pub fn custom_slot_from_cover_hash(hash: u64) -> Option<usize> {
+    let low = hash & 0xFFFF_FFFF;
+    if low == 0 {
+        return None;
+    }
+    let prefix = hash & CUSTOM_COVER_HASH_MASK;
+    CUSTOM_COVER_HASH_BASES
+        .iter()
+        .position(|&base| base == prefix)
+}
 
 /// Detected location of the big-font station display-name field inside native `StationUiEntry`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -576,7 +713,6 @@ struct CachedSlotInput {
 struct WriterState {
     cjk_supported: bool,
     slots: [Option<CachedSlotInput>; MAX_CUSTOM_SLOTS],
-    covers: [Option<CoverImage>; MAX_CUSTOM_SLOTS],
 }
 
 impl WriterState {
@@ -584,13 +720,39 @@ impl WriterState {
         Self {
             cjk_supported: true,
             slots: [None, None],
+        }
+    }
+}
+
+struct CoverStageState {
+    covers: [Option<CoverImage>; MAX_CUSTOM_SLOTS],
+}
+
+impl CoverStageState {
+    const fn new() -> Self {
+        Self {
             covers: [None, None],
+        }
+    }
+}
+
+struct CoverGpuState {
+    /// `(grc_tex_ptr, uploaded_cover_gen)` per custom slot, mutated only on the Scaleform thread
+    /// during lazy cover creation/reload and during post-drain hook teardown.
+    textures: [(usize, u64); MAX_CUSTOM_SLOTS],
+}
+
+impl CoverGpuState {
+    const fn new() -> Self {
+        Self {
+            textures: [(0, 0); MAX_CUSTOM_SLOTS],
         }
     }
 }
 
 static HUD_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HUD_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static COVER_BRIDGE_READY: AtomicBool = AtomicBool::new(false);
 static HUD_DETOUR_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOCALISED_STRING_GET: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOCALISED_STRING_RESOLVE: AtomicUsize = AtomicUsize::new(0);
@@ -600,6 +762,12 @@ static ORIG_GET_TRACK_ARTIST_HASH: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TRACK_TITLE_HASH_INNER: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TRACK_ARTIST_HASH_INNER: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_STATION_UI_INFO: AtomicUsize = AtomicUsize::new(0);
+static ORIG_RESOLVE_TTDB_TEXTURE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DOES_TTDB_EXIST: AtomicUsize = AtomicUsize::new(0);
+static FN_WRAP_GRC_TEXTURE_FOR_SCALEFORM: AtomicUsize = AtomicUsize::new(0);
+static FN_INIT_GRC_TEXTURE_DESC: AtomicUsize = AtomicUsize::new(0);
+static FN_CREATE_GRC_TEXTURE: AtomicUsize = AtomicUsize::new(0);
+static FN_DEFERRED_RELEASE_GRC_TEXTURE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_CUSTOM_SLOT: AtomicUsize = AtomicUsize::new(NO_ACTIVE_SLOT);
 static SLOT_TRACK_PTRS: [AtomicUsize; MAX_CUSTOM_SLOTS] =
     [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -613,11 +781,15 @@ static TRACK_HASH_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 static TRACK_INNER_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
 static STATION_UI_INFO_HITS: AtomicU64 = AtomicU64::new(0);
 static STATION_TEXT_OVERRIDE_HITS: AtomicU64 = AtomicU64::new(0);
+static COVER_RESOLVE_HITS: AtomicU64 = AtomicU64::new(0);
+static COVER_UPLOAD_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // Hot 32-byte L1 cache-line lookup table scanned on every text lookup.
 static SLOT_HASHES: [SlotHashes; MAX_CUSTOM_SLOTS] = [const { SlotHashes::new() }; 2];
 static SLOT_RINGS: [SlotRingBuffers; MAX_CUSTOM_SLOTS] = [const { SlotRingBuffers::new() }; 2];
 static WRITER_STATE: Mutex<WriterState> = Mutex::new(WriterState::new());
+static COVER_STAGE_STATE: Mutex<CoverStageState> = Mutex::new(CoverStageState::new());
+static COVER_GPU_STATE: Mutex<CoverGpuState> = Mutex::new(CoverGpuState::new());
 
 /// Diagnostic hit counters across all HUD metadata override paths.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -628,6 +800,8 @@ pub struct HudOverrideHits {
     pub track_outer_hits: u64,
     pub station_ui_info_hits: u64,
     pub station_text_hits: u64,
+    pub cover_resolve_hits: u64,
+    pub cover_upload_count: u64,
 }
 
 struct DetourInFlightGuard;
@@ -658,6 +832,8 @@ pub struct HudMetadataHook {
     title_inner_target: Option<usize>,
     artist_inner_target: Option<usize>,
     station_ui_info_target: Option<usize>,
+    resolve_ttdb_target: Option<usize>,
+    does_ttdb_exist_target: Option<usize>,
     text_by_hash_locked_addr: Option<usize>,
 }
 
@@ -747,6 +923,57 @@ impl HudMetadataHook {
         .ok()
         .and_then(|m| module.base.checked_add(m.rva as usize));
 
+        let resolve_ttdb_rva = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_RESOLVE_TTDB_TEXTURE,
+            "SIG_RESOLVE_TTDB_TEXTURE",
+        )
+        .ok()
+        .map(|m| m.rva);
+        let resolve_ttdb_target =
+            resolve_ttdb_rva.and_then(|rva| module.base.checked_add(rva as usize));
+        let wrap_scaleform_tex_addr = resolve_ttdb_rva.and_then(|rva| {
+            resolve_relative_call_target(module.base, rva, RESOLVE_TTDB_WRAP_CALL_OFFSET)
+        });
+
+        let does_ttdb_exist_target = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_CALL_DOES_TTDB_EXIST,
+            "SIG_CALL_DOES_TTDB_EXIST",
+        )
+        .ok()
+        .and_then(|m| resolve_e8_call_target_rva(m.rva, m.bytes))
+        .and_then(|rva| module.base.checked_add(rva as usize));
+
+        let init_grc_desc_addr = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_INIT_GRC_TEXTURE_DESC,
+            "SIG_INIT_GRC_TEXTURE_DESC",
+        )
+        .ok()
+        .and_then(|m| module.base.checked_add(m.rva as usize));
+
+        let create_grc_tex_addr = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_CREATE_GRC_TEXTURE,
+            "SIG_CREATE_GRC_TEXTURE",
+        )
+        .ok()
+        .and_then(|m| module.base.checked_add(m.rva as usize));
+
+        let deferred_release_grc_tex_addr = find_unique_in_spans(
+            &spans,
+            module.base,
+            &SIG_DEFERRED_RELEASE_GRC_TEXTURE,
+            "SIG_DEFERRED_RELEASE_GRC_TEXTURE",
+        )
+        .ok()
+        .and_then(|m| module.base.checked_add(m.rva as usize));
+
         if HUD_HOOK_INSTALLED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -758,6 +985,15 @@ impl HudMetadataHook {
 
         reset_hud_state();
         let _ = monotonic_now_ms();
+
+        FN_WRAP_GRC_TEXTURE_FOR_SCALEFORM
+            .store(wrap_scaleform_tex_addr.unwrap_or(0), Ordering::Release);
+        FN_INIT_GRC_TEXTURE_DESC.store(init_grc_desc_addr.unwrap_or(0), Ordering::Release);
+        FN_CREATE_GRC_TEXTURE.store(create_grc_tex_addr.unwrap_or(0), Ordering::Release);
+        FN_DEFERRED_RELEASE_GRC_TEXTURE.store(
+            deferred_release_grc_tex_addr.unwrap_or(0),
+            Ordering::Release,
+        );
 
         let orig_localised = match unsafe {
             MinHook::create_hook(
@@ -820,6 +1056,30 @@ impl HudMetadataHook {
             &mut installed_targets,
         );
 
+        let cover_helpers_ready = wrap_scaleform_tex_addr.is_some()
+            && init_grc_desc_addr.is_some()
+            && create_grc_tex_addr.is_some();
+        let mut installed_resolve_ttdb = if cover_helpers_ready {
+            try_create_optional_hook(
+                resolve_ttdb_target,
+                detour_resolve_ttdb_texture as *const () as *mut c_void,
+                &ORIG_RESOLVE_TTDB_TEXTURE,
+                &mut installed_targets,
+            )
+        } else {
+            None
+        };
+        let mut installed_does_ttdb_exist = if installed_resolve_ttdb.is_some() {
+            try_create_optional_hook(
+                does_ttdb_exist_target,
+                detour_does_ttdb_exist as *const () as *mut c_void,
+                &ORIG_DOES_TTDB_EXIST,
+                &mut installed_targets,
+            )
+        } else {
+            None
+        };
+
         HUD_HOOK_ACTIVE.store(true, Ordering::Release);
 
         if let Err(err) = unsafe { MinHook::enable_hook(localised_target as *mut c_void) } {
@@ -835,6 +1095,12 @@ impl HudMetadataHook {
         try_enable_optional_hook(&mut installed_title_inner, &ORIG_TRACK_TITLE_HASH_INNER);
         try_enable_optional_hook(&mut installed_artist_inner, &ORIG_TRACK_ARTIST_HASH_INNER);
         try_enable_optional_hook(&mut installed_station_ui, &ORIG_GET_STATION_UI_INFO);
+        try_enable_optional_hook(&mut installed_resolve_ttdb, &ORIG_RESOLVE_TTDB_TEXTURE);
+        try_enable_optional_hook(&mut installed_does_ttdb_exist, &ORIG_DOES_TTDB_EXIST);
+
+        if installed_resolve_ttdb.is_some() && cover_helpers_ready {
+            COVER_BRIDGE_READY.store(true, Ordering::Release);
+        }
 
         Ok(Self {
             localised_target,
@@ -845,8 +1111,20 @@ impl HudMetadataHook {
             title_inner_target: installed_title_inner,
             artist_inner_target: installed_artist_inner,
             station_ui_info_target: installed_station_ui,
+            resolve_ttdb_target: installed_resolve_ttdb,
+            does_ttdb_exist_target: installed_does_ttdb_exist,
             text_by_hash_locked_addr,
         })
+    }
+
+    /// Returns whether the native Scaleform TTDB custom cover icon bridge is active.
+    pub fn has_cover_bridge(&self) -> bool {
+        self.resolve_ttdb_target.is_some() && COVER_BRIDGE_READY.load(Ordering::Acquire)
+    }
+
+    /// Returns whether the `DoesTtdbTextureExist` (`0x044F7000`) detour is active.
+    pub fn has_does_ttdb_exist_hook(&self) -> bool {
+        self.does_ttdb_exist_target.is_some()
     }
 
     /// Returns whether the `GetStationUiInfo` (`0x04C07E20`) detour is active.
@@ -933,6 +1211,8 @@ impl HudMetadataHook {
             track_outer_hits: TRACK_HASH_OVERRIDE_HITS.load(Ordering::Relaxed),
             station_ui_info_hits: STATION_UI_INFO_HITS.load(Ordering::Relaxed),
             station_text_hits: STATION_TEXT_OVERRIDE_HITS.load(Ordering::Relaxed),
+            cover_resolve_hits: COVER_RESOLVE_HITS.load(Ordering::Relaxed),
+            cover_upload_count: COVER_UPLOAD_COUNT.load(Ordering::Relaxed),
         }
     }
 
@@ -996,10 +1276,10 @@ impl HudMetadataHook {
     /// Validates and stages a `256x256` RGBA `CoverImage` for custom slot `0..2` in bounded
     /// `< 8 MB` system RAM (`512 KB` for two slots) and increments the cover generation counter.
     ///
-    /// Architectural note: On Xbox Scarlett (`game_scarlett_master.exe` under Vodka/Larp D3D12X),
-    /// `grcTextureScarlett` uses hardware-tiled memory and our global constraints forbid hooking
-    /// DX12 `Present` or Streamline swapchains. Staging covers here with monotonic generation
-    /// counters keeps the cache strictly `< 8 MB` and ready for a future safe TXD bridge.
+    /// On the next Scaleform `ResolveTtdbTexture` lookup for that custom slot's rotating 64-bit
+    /// TTDB hash, the game UI thread lazily uploads the staged RGBA8 pixels into a native RAGE 9
+    /// `grcTexture` (`CreateGrcTexture`, `DXGI_FORMAT_R8G8B8A8_UNORM`) and wraps it via
+    /// `WrapGrcTextureForScaleform` with zero DX12 `Present` / Streamline swapchain hooks.
     pub fn upload_slot_cover(&self, slot: usize, cover: &CoverImage) {
         if slot >= MAX_CUSTOM_SLOTS {
             return;
@@ -1018,7 +1298,7 @@ impl HudMetadataHook {
             return;
         }
 
-        let mut guard = lock_writer_state();
+        let mut guard = lock_cover_stage_state();
         guard.covers[slot] = Some(cover.clone());
         SLOT_RINGS[slot].cover_gen.fetch_add(1, Ordering::AcqRel);
     }
@@ -1032,7 +1312,7 @@ impl HudMetadataHook {
 
     /// Returns total cached RGBA cover byte count across both custom slots.
     pub fn cached_cover_bytes(&self) -> usize {
-        let guard = lock_writer_state();
+        let guard = lock_cover_stage_state();
         guard
             .covers
             .iter()
@@ -1043,7 +1323,7 @@ impl HudMetadataHook {
 
 impl Drop for HudMetadataHook {
     fn drop(&mut self) {
-        let mut targets = Vec::with_capacity(8);
+        let mut targets = Vec::with_capacity(10);
         targets.push(self.localised_target);
         if let Some(addr) = self.resolve_target {
             targets.push(addr);
@@ -1064,6 +1344,12 @@ impl Drop for HudMetadataHook {
             targets.push(addr);
         }
         if let Some(addr) = self.station_ui_info_target {
+            targets.push(addr);
+        }
+        if let Some(addr) = self.resolve_ttdb_target {
+            targets.push(addr);
+        }
+        if let Some(addr) = self.does_ttdb_exist_target {
             targets.push(addr);
         }
         teardown_hud_hooks(&targets);
@@ -1099,22 +1385,68 @@ fn try_enable_optional_hook(installed: &mut Option<usize>, orig_slot: &AtomicUsi
     }
 }
 
-fn resolve_inner_track_hash_target(module_base: usize, outer_rva: u32) -> Option<usize> {
-    let call_rva = outer_rva.checked_add(INNER_TRACK_HASH_CALL_OFFSET as u32)?;
+fn resolve_relative_call_target(
+    module_base: usize,
+    fn_rva: u32,
+    call_offset: usize,
+) -> Option<usize> {
+    let call_rva = fn_rva.checked_add(u32::try_from(call_offset).ok()?)?;
     let call_addr = module_base.checked_add(call_rva as usize)?;
     if !is_readable_range(call_addr, 5) {
         return None;
     }
     // SAFETY: `is_readable_range` verified 5 committed readable bytes at `call_addr`.
     let call_bytes = unsafe { core::slice::from_raw_parts(call_addr as *const u8, 5) };
-    let inner_rva = resolve_e8_call_target_rva(call_rva, call_bytes)?;
-    module_base.checked_add(inner_rva as usize)
+    let target_rva = resolve_e8_call_target_rva(call_rva, call_bytes)?;
+    module_base.checked_add(target_rva as usize)
+}
+
+fn resolve_inner_track_hash_target(module_base: usize, outer_rva: u32) -> Option<usize> {
+    resolve_relative_call_target(module_base, outer_rva, INNER_TRACK_HASH_CALL_OFFSET)
 }
 
 fn lock_writer_state() -> std::sync::MutexGuard<'static, WriterState> {
     match WRITER_STATE.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_cover_stage_state() -> std::sync::MutexGuard<'static, CoverStageState> {
+    match COVER_STAGE_STATE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_cover_gpu_state() -> std::sync::MutexGuard<'static, CoverGpuState> {
+    match COVER_GPU_STATE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[inline]
+fn deferred_release_grc_texture(tex_ptr: usize) {
+    if tex_ptr < 0x1_0000 {
+        return;
+    }
+    let release_addr = FN_DEFERRED_RELEASE_GRC_TEXTURE.load(Ordering::Acquire);
+    if release_addr < 0x1_0000 {
+        return;
+    }
+    // SAFETY: `release_addr` is verified against `SIG_DEFERRED_RELEASE_GRC_TEXTURE` (`0x00BFB010`),
+    // which acquires RAGE's deferred-release ring lock and queues `tex_ptr` for post-GPU-fence `DecRef`.
+    let release_fn: DeferredReleaseGrcTextureFn = unsafe { core::mem::transmute(release_addr) };
+    unsafe { release_fn(tex_ptr as *mut c_void) };
+}
+
+fn release_all_cached_cover_textures() {
+    let mut gpu = lock_cover_gpu_state();
+    for entry in &mut gpu.textures {
+        let old_ptr = entry.0;
+        *entry = (0, 0);
+        deferred_release_grc_texture(old_ptr);
     }
 }
 
@@ -1161,7 +1493,16 @@ fn reset_hud_state() {
     let mut guard = lock_writer_state();
     guard.cjk_supported = system_cjk;
     guard.slots = [None, None];
-    guard.covers = [None, None];
+    drop(guard);
+    {
+        let mut stage = lock_cover_stage_state();
+        stage.covers = [None, None];
+    }
+    {
+        let mut gpu = lock_cover_gpu_state();
+        gpu.textures = [(0, 0); MAX_CUSTOM_SLOTS];
+    }
+    COVER_BRIDGE_READY.store(false, Ordering::Release);
     ACTIVE_CUSTOM_SLOT.store(NO_ACTIVE_SLOT, Ordering::Release);
     STATION_UI_NAME_FIELD.store(StationUiNameField::None as u8, Ordering::Release);
     STATION_UI_MODAL_FIELD04.store(0, Ordering::Release);
@@ -1173,6 +1514,8 @@ fn reset_hud_state() {
     TRACK_INNER_OVERRIDE_HITS.store(0, Ordering::Release);
     STATION_UI_INFO_HITS.store(0, Ordering::Release);
     STATION_TEXT_OVERRIDE_HITS.store(0, Ordering::Release);
+    COVER_RESOLVE_HITS.store(0, Ordering::Release);
+    COVER_UPLOAD_COUNT.store(0, Ordering::Release);
     for idx in 0..MAX_CUSTOM_SLOTS {
         SLOT_TRACK_PTRS[idx].store(0, Ordering::Release);
         SLOT_HASHES[idx].ready.store(false, Ordering::Release);
@@ -1187,6 +1530,7 @@ fn reset_hud_state() {
 
 fn teardown_hud_hooks(targets: &[usize]) {
     HUD_HOOK_ACTIVE.store(false, Ordering::Release);
+    COVER_BRIDGE_READY.store(false, Ordering::Release);
 
     for &addr in targets {
         unsafe {
@@ -1208,6 +1552,7 @@ fn teardown_hud_hooks(targets: &[usize]) {
     }
 
     if HUD_DETOUR_IN_FLIGHT.load(Ordering::Acquire) == 0 {
+        release_all_cached_cover_textures();
         for &addr in targets {
             unsafe {
                 let _ = MinHook::remove_hook(addr as *mut c_void);
@@ -1221,6 +1566,12 @@ fn teardown_hud_hooks(targets: &[usize]) {
         ORIG_TRACK_TITLE_HASH_INNER.store(0, Ordering::Release);
         ORIG_TRACK_ARTIST_HASH_INNER.store(0, Ordering::Release);
         ORIG_GET_STATION_UI_INFO.store(0, Ordering::Release);
+        ORIG_RESOLVE_TTDB_TEXTURE.store(0, Ordering::Release);
+        ORIG_DOES_TTDB_EXIST.store(0, Ordering::Release);
+        FN_WRAP_GRC_TEXTURE_FOR_SCALEFORM.store(0, Ordering::Release);
+        FN_INIT_GRC_TEXTURE_DESC.store(0, Ordering::Release);
+        FN_CREATE_GRC_TEXTURE.store(0, Ordering::Release);
+        FN_DEFERRED_RELEASE_GRC_TEXTURE.store(0, Ordering::Release);
         reset_hud_state();
         HUD_HOOK_INSTALLED.store(false, Ordering::Release);
     }
@@ -1749,6 +2100,13 @@ unsafe extern "C" fn detour_get_station_ui_info(station_hash: u32, out_info: *mu
                     out_info.add(0x04) as *mut u32,
                     current_station_sentinel_hash(slot),
                 );
+                if COVER_BRIDGE_READY.load(Ordering::Acquire) {
+                    let cover_gen = SLOT_RINGS[slot].cover_gen.load(Ordering::Acquire);
+                    if let Some(cover_hash) = custom_cover_ttdb_hash(slot, cover_gen) {
+                        core::ptr::write_unaligned(out_info.add(0x08) as *mut u64, cover_hash);
+                        core::ptr::write_unaligned(out_info.add(0x10) as *mut u32, 0u32);
+                    }
+                }
             }
             StationUiNameField::Field10 => {
                 core::ptr::write_unaligned(out_info as *mut u32, station_hash);
@@ -1816,4 +2174,193 @@ unsafe extern "C" fn detour_get_station_ui_info(station_hash: u32, out_info: *mu
             StationUiNameField::None => {}
         }
     }
+}
+
+fn ensure_slot_cover_texture(slot: usize) -> Option<*mut c_void> {
+    if slot >= MAX_CUSTOM_SLOTS || !SLOT_HASHES[slot].ready.load(Ordering::Acquire) {
+        return None;
+    }
+    let init_desc_addr = FN_INIT_GRC_TEXTURE_DESC.load(Ordering::Acquire);
+    let create_tex_addr = FN_CREATE_GRC_TEXTURE.load(Ordering::Acquire);
+    if init_desc_addr < 0x1_0000 || create_tex_addr < 0x1_0000 {
+        return None;
+    }
+
+    let mut gpu = lock_cover_gpu_state();
+    let desired_gen = SLOT_RINGS[slot].cover_gen.load(Ordering::Acquire);
+    if desired_gen == 0 {
+        return None;
+    }
+    let (cached_ptr, cached_gen) = gpu.textures[slot];
+    if cached_ptr >= 0x1_0000 && cached_gen == desired_gen {
+        return Some(cached_ptr as *mut c_void);
+    }
+
+    // Snapshot staged RGBA pixels outside `CreateGrcTexture` so `upload_slot_cover` never blocks on GPU upload.
+    let staged = {
+        let stage = lock_cover_stage_state();
+        stage.covers[slot].clone()
+    };
+    let Some(cover) = staged else {
+        return (cached_ptr >= 0x1_0000).then_some(cached_ptr as *mut c_void);
+    };
+    let expected_len = (cover.width as usize)
+        .checked_mul(cover.height as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    if cover.width == 0 || cover.height == 0 || cover.rgba.len() != expected_len {
+        return (cached_ptr >= 0x1_0000).then_some(cached_ptr as *mut c_void);
+    }
+
+    let mut desc = [0u8; 16];
+    // SAFETY: `init_desc_addr` is verified against `SIG_INIT_GRC_TEXTURE_DESC` (`0x0501F4A0`),
+    // a pure leaf initializer writing the 14-byte `grcTextureDesc` into `desc`.
+    let init_desc: InitGrcTextureDescFn = unsafe { core::mem::transmute(init_desc_addr) };
+    unsafe {
+        init_desc(
+            &mut desc,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            cover.width,
+            cover.height,
+            1,    // mip_levels
+            0,    // msaa / samples
+            0xFF, // default swizzle/flag byte
+            1,    // depth / array size
+            1,    // 2D texture type
+        );
+    }
+
+    let data_params = GrcTextureDataParams {
+        linear_pixels: cover.rgba.as_ptr(),
+        linear_size: cover.rgba.len() as u64,
+        tiled_pixels: core::ptr::null(),
+        tiled_size: 0,
+        flags_u32: 0,
+        flag_u8: 0,
+        _pad: [0; 3],
+    };
+    let zero16 = [0u8; 16];
+
+    // SAFETY: `create_tex_addr` is verified against `SIG_CREATE_GRC_TEXTURE` (`0x0034BEB0`).
+    // Passing `is_pre_tiled = 0`, `mem_usage = 2`, `bind_flags = 8` (SRV), and `linear_pixels`
+    // matches `0x019F545A` so RAGE 9 allocates GPU memory, tiles pixels synchronously, creates
+    // the D3D12 SRV descriptor, and returns a `grcTexture*` with initial refcount `1`.
+    let create_tex: CreateGrcTextureFn = unsafe { core::mem::transmute(create_tex_addr) };
+    let new_tex = unsafe {
+        create_tex(
+            core::ptr::null(),
+            &desc,
+            0,
+            2,
+            &data_params,
+            8,
+            0,
+            &zero16,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        )
+    };
+    let new_ptr = new_tex as usize;
+    if new_ptr < 0x1_0000 {
+        return (cached_ptr >= 0x1_0000).then_some(cached_ptr as *mut c_void);
+    }
+
+    gpu.textures[slot] = (new_ptr, desired_gen);
+    COVER_UPLOAD_COUNT.fetch_add(1, Ordering::Relaxed);
+    drop(gpu);
+
+    if cached_ptr >= 0x1_0000 && cached_ptr != new_ptr {
+        deferred_release_grc_texture(cached_ptr);
+    }
+
+    Some(new_tex)
+}
+
+unsafe extern "C" fn detour_does_ttdb_exist(hash: u64) -> u8 {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if HUD_HOOK_ACTIVE.load(Ordering::Acquire) && COVER_BRIDGE_READY.load(Ordering::Acquire) {
+        if let Some(slot) = custom_slot_from_cover_hash(hash) {
+            if SLOT_HASHES[slot].ready.load(Ordering::Acquire)
+                && SLOT_RINGS[slot].cover_gen.load(Ordering::Acquire) > 0
+            {
+                return 1;
+            }
+        }
+    }
+
+    let orig_addr = ORIG_DOES_TTDB_EXIST.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return 0;
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `DoesTtdbTextureExist`.
+    let orig: DoesTtdbExistFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(hash) }
+}
+
+unsafe extern "C" fn detour_resolve_ttdb_texture(
+    loader: *mut c_void,
+    movie: *mut c_void,
+    ttdb_hash: u64,
+    rect: *const [f32; 4],
+) -> *mut c_void {
+    let _in_flight = DetourInFlightGuard::enter();
+
+    if HUD_HOOK_ACTIVE.load(Ordering::Acquire) && COVER_BRIDGE_READY.load(Ordering::Acquire) {
+        if let Some(slot) = custom_slot_from_cover_hash(ttdb_hash) {
+            let wrap_addr = FN_WRAP_GRC_TEXTURE_FOR_SCALEFORM.load(Ordering::Acquire);
+            if wrap_addr >= 0x1_0000
+                && (loader as usize) >= 0x1_0000
+                && (movie as usize) >= 0x1_0000
+                && (rect as usize) >= 0x1_0000
+            {
+                if let Some(grc_tex) = ensure_slot_cover_texture(slot) {
+                    // SAFETY: Matches `ResolveTtdbTexture` (`0x04037A60..0x04037A8B`):
+                    // `tex_mgr = *(loader + 0x18)`, `movie_id = *(movie + 0x10)`, and passing
+                    // `txd_slot = 0x003FFFFF` + `ttdb_hash64 = 0` routes `WrapGrcTextureForScaleform`
+                    // through the plain refcounted `0x01767B70` Scaleform texture constructor
+                    // (`grcTexture::AddRef`, zero TXD/TTDB streaming side-effects).
+                    let tex_mgr = unsafe {
+                        core::ptr::read_unaligned(
+                            (loader as *const u8).add(SCALEFORM_LOADER_TEX_MGR_OFFSET)
+                                as *const *mut c_void,
+                        )
+                    };
+                    let movie_id = unsafe {
+                        core::ptr::read_unaligned(
+                            (movie as *const u8).add(SCALEFORM_MOVIE_ID_OFFSET) as *const u32,
+                        )
+                    };
+                    let local_rect = unsafe { core::ptr::read_unaligned(rect) };
+                    if (tex_mgr as usize) >= 0x1_0000 {
+                        let wrap_fn: WrapGrcTextureForScaleformFn =
+                            unsafe { core::mem::transmute(wrap_addr) };
+                        let wrapped = unsafe {
+                            wrap_fn(
+                                tex_mgr,
+                                grc_tex,
+                                0,
+                                movie_id,
+                                INVALID_TXD_SLOT,
+                                0,
+                                &local_rect,
+                            )
+                        };
+                        if !wrapped.is_null() {
+                            COVER_RESOLVE_HITS.fetch_add(1, Ordering::Relaxed);
+                            return wrapped;
+                        }
+                    }
+                }
+            }
+            return core::ptr::null_mut();
+        }
+    }
+
+    let orig_addr = ORIG_RESOLVE_TTDB_TEXTURE.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `orig_addr` is the valid MinHook trampoline for `ResolveTtdbTexture`.
+    let orig: ResolveTtdbTextureFn = unsafe { core::mem::transmute(orig_addr) };
+    unsafe { orig(loader, movie, ttdb_hash, rect) }
 }

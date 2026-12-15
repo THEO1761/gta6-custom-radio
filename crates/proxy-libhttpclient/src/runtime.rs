@@ -169,7 +169,21 @@ impl RuntimeController {
             .active_slot_ref(slot_idx)
             .map_or(&default_cfg, |s| s.config());
         let cover = load_or_generate_cover(cfg, &self.config_root);
+        let icon_label = if cfg.icon.trim().is_empty() {
+            "<generated>"
+        } else {
+            cfg.icon.as_str()
+        };
         hud.upload_slot_cover(slot_idx, &cover);
+        log_line(
+            LogLevel::Info,
+            &format!(
+                "staged cover for slot {slot_idx} ({}x{}, gen={}, icon={icon_label:?})",
+                cover.width,
+                cover.height,
+                hud.cached_cover_generation(slot_idx)
+            ),
+        );
     }
 
     fn push_all_covers(&self) {
@@ -672,6 +686,8 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             let has_inner_track = hud.has_inner_track_hash_hooks();
             let has_station_ui = hud.has_station_ui_info_hook();
             let has_text_probe = hud.has_locked_text_lookup();
+            let has_cover_bridge = hud.has_cover_bridge();
+            let has_does_ttdb = hud.has_does_ttdb_exist_hook();
             let cjk_enabled = game_hooks::detect_system_cjk_support();
             let ui_entries = StationTableHook::snapshot_station_ui_entries(activated.mgr_ptr);
             let ui_report = hud.configure_station_ui_entries(&ui_entries);
@@ -679,7 +695,7 @@ pub fn run_mod_runtime(config_path: PathBuf) {
             log_line(
                 LogLevel::Info,
                 &format!(
-                    "installed native HUD metadata hooks (GetString=true, Resolve={has_resolve}, CText_GetByHash={has_ctext}, track_outer={has_track_hashes}, track_inner={has_inner_track}, station_ui={has_station_ui}, text_probe={has_text_probe}, ui_entries={}, ui_name_field={:?}, modal_f04=0x{:08x}, cjk={cjk_enabled}, {} slot(s) bound)",
+                    "installed native HUD metadata hooks (GetString=true, Resolve={has_resolve}, CText_GetByHash={has_ctext}, track_outer={has_track_hashes}, track_inner={has_inner_track}, station_ui={has_station_ui}, cover_bridge={has_cover_bridge}, does_ttdb={has_does_ttdb}, text_probe={has_text_probe}, ui_entries={}, ui_name_field={:?}, modal_f04=0x{:08x}, cjk={cjk_enabled}, {} slot(s) bound)",
                     ui_report.rows.len(),
                     ui_report.detected_name_field,
                     ui_report.modal_field_04,
@@ -711,7 +727,7 @@ pub fn run_mod_runtime(config_path: PathBuf) {
                 }
                 let e = row.entry;
                 log_line(
-                    LogLevel::Info,
+                    LogLevel::Debug,
                     &format!(
                         "station_ui[{idx}] hash=0x{:08x} f04=0x{:08x} f08=0x{:016x} f10=0x{:08x} {}",
                         e.station_hash,
@@ -791,6 +807,8 @@ pub fn run_mod_runtime(config_path: PathBuf) {
     let mut logged_first_track_outer_hit = false;
     let mut logged_first_station_ui_hit = false;
     let mut logged_first_station_text_hit = false;
+    let mut logged_first_cover_upload = false;
+    let mut logged_first_cover_resolve = false;
 
     loop {
         let raw_mapping = hook.poll_active_hardware_slots(activated.mgr_ptr, &activated);
@@ -915,6 +933,26 @@ pub fn run_mod_runtime(config_path: PathBuf) {
                     &format!(
                         "HUD station display-name text override active (hits={})",
                         hits.station_text_hits
+                    ),
+                );
+            }
+            if !logged_first_cover_upload && hits.cover_upload_count > 0 {
+                logged_first_cover_upload = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "HUD custom cover grcTexture uploaded to GPU (uploads={})",
+                        hits.cover_upload_count
+                    ),
+                );
+            }
+            if !logged_first_cover_resolve && hits.cover_resolve_hits > 0 {
+                logged_first_cover_resolve = true;
+                log_line(
+                    LogLevel::Info,
+                    &format!(
+                        "HUD Scaleform TTDB custom cover icon override active (hits={})",
+                        hits.cover_resolve_hits
                     ),
                 );
             }

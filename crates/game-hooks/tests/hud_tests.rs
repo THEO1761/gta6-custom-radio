@@ -10,13 +10,16 @@ static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use game_hooks::audio_hook::HookError;
 use game_hooks::hud_hook::{
-    detect_system_cjk_support, format_artist_with_banner, is_cjk_code_page, is_cjk_lang_id,
-    mode_banner_tag, monotonic_now_ms, probe_station_ui_entries_with, sanitize_for_locale,
-    HudMetadataHook, StationUiNameField, StationUiProbeReport, BANNER_DURATION_MS,
-    CUSTOM_ARTIST_HASHES, CUSTOM_STATION_HASHES, CUSTOM_TITLE_HASHES, RELOAD_BANNER_TAG,
-    SIG_CALL_GET_STATION_UI_INFO, SIG_CALL_GET_TRACK_ARTIST_HASH, SIG_CALL_GET_TRACK_TITLE_HASH,
-    SIG_CTEXT_GET_BY_HASH, SIG_GET_TEXT_BY_HASH_LOCKED, SIG_LOCALISED_STRING_GET,
-    SIG_LOCALISED_STRING_RESOLVE, STATION_UI_NOT_FOUND_SENTINEL,
+    custom_cover_ttdb_hash, custom_slot_from_cover_hash, detect_system_cjk_support,
+    format_artist_with_banner, is_cjk_code_page, is_cjk_lang_id, mode_banner_tag, monotonic_now_ms,
+    probe_station_ui_entries_with, sanitize_for_locale, HudMetadataHook, StationUiNameField,
+    StationUiProbeReport, BANNER_DURATION_MS, CUSTOM_ARTIST_HASHES, CUSTOM_COVER_HASH_BASES,
+    CUSTOM_STATION_HASHES, CUSTOM_TITLE_HASHES, DXGI_FORMAT_R8G8B8A8_UNORM, RELOAD_BANNER_TAG,
+    SIG_CALL_DOES_TTDB_EXIST, SIG_CALL_GET_STATION_UI_INFO, SIG_CALL_GET_TRACK_ARTIST_HASH,
+    SIG_CALL_GET_TRACK_TITLE_HASH, SIG_CREATE_GRC_TEXTURE, SIG_CTEXT_GET_BY_HASH,
+    SIG_DEFERRED_RELEASE_GRC_TEXTURE, SIG_GET_TEXT_BY_HASH_LOCKED, SIG_INIT_GRC_TEXTURE_DESC,
+    SIG_LOCALISED_STRING_GET, SIG_LOCALISED_STRING_RESOLVE, SIG_RESOLVE_TTDB_TEXTURE,
+    STATION_UI_NOT_FOUND_SENTINEL,
 };
 use game_hooks::sigscan::{count_matches, parse_pe64_sections, scan_bytes};
 use game_hooks::stations::StationUiEntry;
@@ -285,6 +288,81 @@ fn test_localised_string_get_signature_unique_in_local_binary() {
     assert_eq!(
         text.virtual_address as u64 + text_locked_off as u64,
         0x010F_BF80
+    );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_RESOLVE_TTDB_TEXTURE),
+        1,
+        "SIG_RESOLVE_TTDB_TEXTURE must match exactly once in .text"
+    );
+    let resolve_ttdb_off =
+        scan_bytes(&text_bytes, &SIG_RESOLVE_TTDB_TEXTURE).expect("resolve ttdb sig missing");
+    let resolve_ttdb_rva = text.virtual_address as u64 + resolve_ttdb_off as u64;
+    assert_eq!(resolve_ttdb_rva, 0x0403_7A10);
+    assert_eq!(text_bytes[resolve_ttdb_off + 0x7B], 0xE8);
+    let wrap_rel = i32::from_le_bytes(
+        text_bytes[resolve_ttdb_off + 0x7C..resolve_ttdb_off + 0x80]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        (resolve_ttdb_rva as i64 + 0x7B + 5 + wrap_rel as i64) as u64,
+        0x0403_6F20
+    );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_CALL_DOES_TTDB_EXIST),
+        1,
+        "SIG_CALL_DOES_TTDB_EXIST must match exactly once in .text"
+    );
+    let does_ttdb_call_off =
+        scan_bytes(&text_bytes, &SIG_CALL_DOES_TTDB_EXIST).expect("does ttdb call missing");
+    let does_ttdb_call_rva = text.virtual_address as u64 + does_ttdb_call_off as u64;
+    assert_eq!(does_ttdb_call_rva, 0x044B_DCC4);
+    let does_ttdb_rel = i32::from_le_bytes(
+        text_bytes[does_ttdb_call_off + 1..does_ttdb_call_off + 5]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        (does_ttdb_call_rva as i64 + 5 + does_ttdb_rel as i64) as u64,
+        0x044F_7000
+    );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_INIT_GRC_TEXTURE_DESC),
+        1,
+        "SIG_INIT_GRC_TEXTURE_DESC must match exactly once in .text"
+    );
+    let init_desc_off =
+        scan_bytes(&text_bytes, &SIG_INIT_GRC_TEXTURE_DESC).expect("init grc desc missing");
+    assert_eq!(
+        text.virtual_address as u64 + init_desc_off as u64,
+        0x0501_F4A0
+    );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_CREATE_GRC_TEXTURE),
+        1,
+        "SIG_CREATE_GRC_TEXTURE must match exactly once in .text"
+    );
+    let create_tex_off =
+        scan_bytes(&text_bytes, &SIG_CREATE_GRC_TEXTURE).expect("create grc tex missing");
+    assert_eq!(
+        text.virtual_address as u64 + create_tex_off as u64,
+        0x0034_BEB0
+    );
+
+    assert_eq!(
+        count_matches(&text_bytes, &SIG_DEFERRED_RELEASE_GRC_TEXTURE),
+        1,
+        "SIG_DEFERRED_RELEASE_GRC_TEXTURE must match exactly once in .text"
+    );
+    let release_tex_off = scan_bytes(&text_bytes, &SIG_DEFERRED_RELEASE_GRC_TEXTURE)
+        .expect("deferred release grc tex missing");
+    assert_eq!(
+        text.virtual_address as u64 + release_tex_off as u64,
+        0x00BF_B010
     );
 }
 
@@ -1479,6 +1557,430 @@ fn test_minhook_get_station_ui_info_detour_overrides_custom_station_and_preserve
     assert_eq!(hits.station_text_hits, 3);
 
     drop(hook);
+    unsafe {
+        VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE);
+    }
+}
+
+#[test]
+fn test_custom_cover_ttdb_hash_encoding_and_slot_decoding() {
+    assert_eq!(custom_cover_ttdb_hash(0, 0), None);
+    assert_eq!(custom_cover_ttdb_hash(1, 0), None);
+    assert_eq!(custom_cover_ttdb_hash(2, 1), None);
+
+    let h0_1 = custom_cover_ttdb_hash(0, 1).unwrap();
+    let h0_2 = custom_cover_ttdb_hash(0, 2).unwrap();
+    let h1_1 = custom_cover_ttdb_hash(1, 1).unwrap();
+    assert_ne!(h0_1, h0_2);
+    assert_ne!(h0_1, h1_1);
+    assert_eq!(custom_slot_from_cover_hash(h0_1), Some(0));
+    assert_eq!(custom_slot_from_cover_hash(h0_2), Some(0));
+    assert_eq!(custom_slot_from_cover_hash(h1_1), Some(1));
+
+    // Zero low-32 bits and stock `ttdb_ui.ttpf` hashes must never match custom slots.
+    assert_eq!(
+        custom_slot_from_cover_hash(CUSTOM_COVER_HASH_BASES[0]),
+        None
+    );
+    assert_eq!(custom_slot_from_cover_hash(0), None);
+    assert_eq!(custom_slot_from_cover_hash(0xA9F0_C7E3_951A_62E2), None);
+    assert_eq!(custom_slot_from_cover_hash(0x718D_C4E9_1203_7335), None);
+}
+
+#[test]
+fn test_minhook_cover_ttdb_bridge_uploads_caches_hot_reloads_and_releases() {
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+    };
+
+    #[repr(C, align(16))]
+    struct MockTexDataParams {
+        linear_pixels: *const u8,
+        linear_size: u64,
+        tiled_pixels: *const u8,
+        tiled_size: u64,
+        flags_u32: u32,
+        flag_u8: u8,
+        _pad: [u8; 3],
+    }
+
+    static INIT_CALLS: AtomicU32 = AtomicU32::new(0);
+    static CREATE_CALLS: AtomicU32 = AtomicU32::new(0);
+    static WRAP_CALLS: AtomicU32 = AtomicU32::new(0);
+    static RELEASE_CALLS: AtomicU32 = AtomicU32::new(0);
+    static LAST_RELEASED_PTR: AtomicUsize = AtomicUsize::new(0);
+    static LAST_WRAP_TEX_MGR: AtomicUsize = AtomicUsize::new(0);
+    static LAST_WRAP_GRC_TEX: AtomicUsize = AtomicUsize::new(0);
+    static LAST_WRAP_MOVIE_ID: AtomicU32 = AtomicU32::new(0);
+    static LAST_WRAP_TXD_SLOT: AtomicU32 = AtomicU32::new(0);
+    static LAST_WRAP_TTDB_HASH: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_FIRST_PIXEL_R: AtomicU32 = AtomicU32::new(0);
+    static NEXT_FAKE_TEX: AtomicUsize = AtomicUsize::new(0x0001_0000_0010_0000);
+
+    unsafe extern "C" fn mock_init_desc(
+        out_desc: *mut [u8; 16],
+        format: u8,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        msaa: u8,
+        swizzle: u8,
+        depth: u32,
+        tex_type: u8,
+    ) {
+        assert_eq!(format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(width, COVER_SIZE);
+        assert_eq!(height, COVER_SIZE);
+        assert_eq!(mip_levels, 1);
+        assert_eq!(msaa, 0);
+        assert_eq!(swizzle, 0xFF);
+        assert_eq!(depth, 1);
+        assert_eq!(tex_type, 1);
+        let d = &mut *out_desc;
+        d[0..2].copy_from_slice(&(width as u16).to_le_bytes());
+        d[2..4].copy_from_slice(&(height as u16).to_le_bytes());
+        d[4..6].copy_from_slice(&(depth as u16).to_le_bytes());
+        d[6] = tex_type;
+        d[7] = format;
+        INIT_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn mock_create_tex(
+        name: *const c_char,
+        desc: *const [u8; 16],
+        is_pre_tiled: u8,
+        mem_usage: u32,
+        data_params: *const MockTexDataParams,
+        bind_flags: u32,
+        flag_u8: u8,
+        zero16: *const [u8; 16],
+        extra_flags: *const u32,
+        reuse_tex: *mut c_void,
+    ) -> *mut c_void {
+        assert!(name.is_null());
+        assert_eq!((*desc)[7], DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(is_pre_tiled, 0);
+        assert_eq!(mem_usage, 2);
+        assert_eq!(bind_flags, 8);
+        assert_eq!(flag_u8, 0);
+        assert_eq!(*zero16, [0u8; 16]);
+        assert!(extra_flags.is_null());
+        assert!(reuse_tex.is_null());
+        let params = &*data_params;
+        assert!(!params.linear_pixels.is_null());
+        assert_eq!(params.linear_size, (COVER_SIZE * COVER_SIZE * 4) as u64);
+        assert!(params.tiled_pixels.is_null());
+        assert_eq!(params.tiled_size, 0);
+        LAST_FIRST_PIXEL_R.store(*params.linear_pixels as u32, Ordering::SeqCst);
+        CREATE_CALLS.fetch_add(1, Ordering::SeqCst);
+        NEXT_FAKE_TEX.fetch_add(0x100, Ordering::SeqCst) as *mut c_void
+    }
+
+    unsafe extern "C" fn mock_wrap_scaleform(
+        tex_mgr: *mut c_void,
+        grc_tex: *mut c_void,
+        unused_r8: u32,
+        movie_id: u32,
+        txd_slot: u32,
+        ttdb_hash64: u64,
+        rect: *const [f32; 4],
+    ) -> *mut c_void {
+        assert_eq!(unused_r8, 0);
+        assert_eq!(*rect, [0.0, 0.0, 1.0, 1.0]);
+        LAST_WRAP_TEX_MGR.store(tex_mgr as usize, Ordering::SeqCst);
+        LAST_WRAP_GRC_TEX.store(grc_tex as usize, Ordering::SeqCst);
+        LAST_WRAP_MOVIE_ID.store(movie_id, Ordering::SeqCst);
+        LAST_WRAP_TXD_SLOT.store(txd_slot, Ordering::SeqCst);
+        LAST_WRAP_TTDB_HASH.store(ttdb_hash64, Ordering::SeqCst);
+        WRAP_CALLS.fetch_add(1, Ordering::SeqCst);
+        ((grc_tex as usize) | 0x8) as *mut c_void
+    }
+
+    unsafe extern "C" fn mock_deferred_release(tex: *mut c_void) {
+        LAST_RELEASED_PTR.store(tex as usize, Ordering::SeqCst);
+        RELEASE_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn write_abs_jmp(dst: *mut u8, target: usize) {
+        let mut stub = [0u8; 12];
+        stub[0] = 0x48;
+        stub[1] = 0xB8;
+        stub[2..10].copy_from_slice(&(target as u64).to_le_bytes());
+        stub[10] = 0xFF;
+        stub[11] = 0xE0;
+        unsafe {
+            core::ptr::copy_nonoverlapping(stub.as_ptr(), dst, stub.len());
+        }
+    }
+
+    let _serial = HOOK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    INIT_CALLS.store(0, Ordering::SeqCst);
+    CREATE_CALLS.store(0, Ordering::SeqCst);
+    WRAP_CALLS.store(0, Ordering::SeqCst);
+    RELEASE_CALLS.store(0, Ordering::SeqCst);
+    LAST_RELEASED_PTR.store(0, Ordering::SeqCst);
+    NEXT_FAKE_TEX.store(0x0001_0000_0010_0000, Ordering::SeqCst);
+
+    let image_size = 0x8000usize;
+    let pe_template =
+        build_synthetic_pe64_image(image_size, &[(b".text\0\0\0", 0x1000, 0x6000, 0x6000_0020)]);
+    let base = unsafe {
+        VirtualAlloc(
+            core::ptr::null(),
+            image_size,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_EXECUTE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(base, 0);
+
+    let get_str_rva = 0x1200usize;
+    let ui_call_rva = 0x1500usize;
+    let ui_fn_rva = 0x1600usize;
+    let resolve_ttdb_rva = 0x1800usize;
+    let wrap_fn_rva = 0x1A00usize;
+    let does_ttdb_call_rva = 0x1C00usize;
+    let does_ttdb_fn_rva = 0x1D00usize;
+    let init_desc_rva = 0x1F00usize;
+    let create_tex_rva = 0x2100usize;
+    let deferred_rel_rva = 0x2300usize;
+
+    unsafe {
+        let code = core::slice::from_raw_parts_mut(base as *mut u8, image_size);
+        code.copy_from_slice(&pe_template);
+
+        // Required SIG_LOCALISED_STRING_GET
+        code[get_str_rva..get_str_rva + SIG_LOCALISED_STRING_GET.bytes.len()]
+            .copy_from_slice(SIG_LOCALISED_STRING_GET.bytes);
+        let helper_rva = get_str_rva + 0x80;
+        let rel = (helper_rva as isize) - ((get_str_rva + 0x10) as isize);
+        code[get_str_rva + 0x0C..get_str_rva + 0x10].copy_from_slice(&(rel as i32).to_le_bytes());
+        code[helper_rva] = 0xC3;
+
+        // SIG_CALL_GET_STATION_UI_INFO -> ui_fn_rva
+        code[ui_call_rva..ui_call_rva + SIG_CALL_GET_STATION_UI_INFO.bytes.len()]
+            .copy_from_slice(SIG_CALL_GET_STATION_UI_INFO.bytes);
+        let ui_rel = (ui_fn_rva as isize) - ((ui_call_rva + 5) as isize);
+        code[ui_call_rva + 1..ui_call_rva + 5].copy_from_slice(&(ui_rel as i32).to_le_bytes());
+        let ui_stub: [u8; 16] = [
+            0xC7, 0x42, 0x04, 0x87, 0x44, 0xCB, 0xA4, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0xC3,
+        ];
+        code[ui_fn_rva..ui_fn_rva + ui_stub.len()].copy_from_slice(&ui_stub);
+
+        // SIG_RESOLVE_TTDB_TEXTURE (stock fallback returns NULL via `xor eax, eax; ret`)
+        // Plus `+0x7B` `E8 rel32` targeting `wrap_fn_rva`!
+        code[resolve_ttdb_rva..resolve_ttdb_rva + SIG_RESOLVE_TTDB_TEXTURE.bytes.len()]
+            .copy_from_slice(SIG_RESOLVE_TTDB_TEXTURE.bytes);
+        let ttdb_null_helper_rva = resolve_ttdb_rva + 0x100;
+        let ttdb_call_rel = (ttdb_null_helper_rva as isize) - ((resolve_ttdb_rva + 0x1D) as isize);
+        code[resolve_ttdb_rva + 0x19..resolve_ttdb_rva + 0x1D]
+            .copy_from_slice(&(ttdb_call_rel as i32).to_le_bytes());
+        code[ttdb_null_helper_rva..ttdb_null_helper_rva + 3].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+        code[resolve_ttdb_rva + 0x7B] = 0xE8;
+        let wrap_rel = (wrap_fn_rva as isize) - ((resolve_ttdb_rva + 0x80) as isize);
+        code[resolve_ttdb_rva + 0x7C..resolve_ttdb_rva + 0x80]
+            .copy_from_slice(&(wrap_rel as i32).to_le_bytes());
+        let ttdb_epilogue = [
+            0x31, 0xC0, 0x48, 0x83, 0xC4, 0x58, 0x5B, 0x5F, 0x5E, 0x41, 0x5E, 0xC3,
+        ];
+        code[resolve_ttdb_rva + 0x82..resolve_ttdb_rva + 0x82 + ttdb_epilogue.len()]
+            .copy_from_slice(&ttdb_epilogue);
+
+        // SIG_CALL_DOES_TTDB_EXIST -> does_ttdb_fn_rva (stock returns 0)
+        code[does_ttdb_call_rva..does_ttdb_call_rva + SIG_CALL_DOES_TTDB_EXIST.bytes.len()]
+            .copy_from_slice(SIG_CALL_DOES_TTDB_EXIST.bytes);
+        let does_rel = (does_ttdb_fn_rva as isize) - ((does_ttdb_call_rva + 5) as isize);
+        code[does_ttdb_call_rva + 1..does_ttdb_call_rva + 5]
+            .copy_from_slice(&(does_rel as i32).to_le_bytes());
+        let does_stub: [u8; 16] = [
+            0x31, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0xC3,
+        ];
+        code[does_ttdb_fn_rva..does_ttdb_fn_rva + does_stub.len()].copy_from_slice(&does_stub);
+
+        // Helper signatures
+        code[init_desc_rva..init_desc_rva + SIG_INIT_GRC_TEXTURE_DESC.bytes.len()]
+            .copy_from_slice(SIG_INIT_GRC_TEXTURE_DESC.bytes);
+        code[create_tex_rva..create_tex_rva + SIG_CREATE_GRC_TEXTURE.bytes.len()]
+            .copy_from_slice(SIG_CREATE_GRC_TEXTURE.bytes);
+        code[deferred_rel_rva..deferred_rel_rva + SIG_DEFERRED_RELEASE_GRC_TEXTURE.bytes.len()]
+            .copy_from_slice(SIG_DEFERRED_RELEASE_GRC_TEXTURE.bytes);
+    }
+
+    let hook = HudMetadataHook::install(base, image_size).expect("install hud hook");
+    assert!(hook.has_station_ui_info_hook());
+    assert!(hook.has_cover_bridge());
+    assert!(hook.has_does_ttdb_exist_hook());
+
+    // Redirect the unhooked helper targets to our Rust mocks after signature discovery.
+    write_abs_jmp(
+        (base + wrap_fn_rva) as *mut u8,
+        mock_wrap_scaleform as *const () as usize,
+    );
+    write_abs_jmp(
+        (base + init_desc_rva) as *mut u8,
+        mock_init_desc as *const () as usize,
+    );
+    write_abs_jmp(
+        (base + create_tex_rva) as *mut u8,
+        mock_create_tex as *const () as usize,
+    );
+    write_abs_jmp(
+        (base + deferred_rel_rva) as *mut u8,
+        mock_deferred_release as *const () as usize,
+    );
+
+    hook.apply_station_ui_probe_config(&StationUiProbeReport {
+        detected_name_field: StationUiNameField::Field04,
+        modal_field_04: 0,
+        modal_field_08_lo: 0,
+        modal_field_08_hi: 0,
+        rows: Vec::new(),
+    });
+    hook.bind_slot_hashes(
+        0,
+        0x8F99_89F8,
+        Some(CUSTOM_TITLE_HASHES[0]),
+        Some(CUSTOM_ARTIST_HASHES[0]),
+    );
+    hook.update_slot_display(
+        0,
+        "自定义电台 1",
+        &TrackMeta {
+            title: "Blinding Lights".to_owned(),
+            artist: "The Weeknd".to_owned(),
+        },
+        None,
+    );
+
+    // Stage initial cover (pixel R = 0xAA)
+    let cover_v1 = CoverImage {
+        width: COVER_SIZE,
+        height: COVER_SIZE,
+        rgba: vec![0xAAu8; (COVER_SIZE * COVER_SIZE * 4) as usize],
+    };
+    hook.upload_slot_cover(0, &cover_v1);
+
+    let ui_fn: unsafe extern "C" fn(u32, *mut StationUiEntry) =
+        unsafe { core::mem::transmute(base + ui_fn_rva) };
+    let does_exist_fn: unsafe extern "C" fn(u64) -> u8 =
+        unsafe { core::mem::transmute(base + does_ttdb_fn_rva) };
+    let resolve_ttdb_fn: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *const [f32; 4],
+    ) -> *mut c_void = unsafe { core::mem::transmute(base + resolve_ttdb_rva) };
+
+    let mut loader_buf = [0u8; 0x30];
+    let fake_tex_mgr = 0x0001_0000_00AA_BBCCusize;
+    loader_buf[0x18..0x20].copy_from_slice(&fake_tex_mgr.to_le_bytes());
+    let mut movie_buf = [0u8; 0x20];
+    movie_buf[0x10..0x14].copy_from_slice(&0x0042u32.to_le_bytes());
+    let rect = [0.0f32, 0.0, 1.0, 1.0];
+
+    let mut ui_out_v1 = StationUiEntry {
+        field_10: 0x1234_5678,
+        pad_14: 0xDEAD_BEEF,
+        ..StationUiEntry::default()
+    };
+    unsafe {
+        ui_fn(0x8F99_89F8, &mut ui_out_v1);
+        assert_eq!(ui_out_v1.field_08, custom_cover_ttdb_hash(0, 1).unwrap());
+        assert_eq!(ui_out_v1.field_10, 0);
+        assert_eq!(ui_out_v1.pad_14, 0xDEAD_BEEF);
+
+        // DoesTtdbExist returns 1 for custom cover hash and 0 for stock hash
+        assert_eq!(does_exist_fn(ui_out_v1.field_08), 1);
+        assert_eq!(does_exist_fn(0xA9F0_C7E3_951A_62E2), 0);
+
+        // Stock hash passes through to original (returns NULL)
+        assert!(resolve_ttdb_fn(
+            loader_buf.as_mut_ptr().cast(),
+            movie_buf.as_mut_ptr().cast(),
+            0xA9F0_C7E3_951A_62E2,
+            &rect
+        )
+        .is_null());
+
+        // First custom cover lookup uploads once and wraps with txd_slot=0x3FFFFF, ttdb_hash=0
+        let img1 = resolve_ttdb_fn(
+            loader_buf.as_mut_ptr().cast(),
+            movie_buf.as_mut_ptr().cast(),
+            ui_out_v1.field_08,
+            &rect,
+        );
+        assert_eq!(img1 as usize, 0x0001_0000_0010_0008);
+        assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CREATE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(WRAP_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_FIRST_PIXEL_R.load(Ordering::SeqCst), 0xAA);
+        assert_eq!(LAST_WRAP_TEX_MGR.load(Ordering::SeqCst), fake_tex_mgr);
+        assert_eq!(
+            LAST_WRAP_GRC_TEX.load(Ordering::SeqCst),
+            0x0001_0000_0010_0000
+        );
+        assert_eq!(LAST_WRAP_MOVIE_ID.load(Ordering::SeqCst), 0x0042);
+        assert_eq!(LAST_WRAP_TXD_SLOT.load(Ordering::SeqCst), 0x003F_FFFF);
+        assert_eq!(LAST_WRAP_TTDB_HASH.load(Ordering::SeqCst), 0);
+
+        // Repeat lookup with same cover generation reuses cached grcTexture without re-uploading!
+        let img1_again = resolve_ttdb_fn(
+            loader_buf.as_mut_ptr().cast(),
+            movie_buf.as_mut_ptr().cast(),
+            ui_out_v1.field_08,
+            &rect,
+        );
+        assert_eq!(img1_again, img1);
+        assert_eq!(CREATE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(WRAP_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(RELEASE_CALLS.load(Ordering::SeqCst), 0);
+
+        // Hot-reload new cover (pixel R = 0x55): rotates hash, uploads v2, deferred-releases v1!
+        let cover_v2 = CoverImage {
+            width: COVER_SIZE,
+            height: COVER_SIZE,
+            rgba: vec![0x55u8; (COVER_SIZE * COVER_SIZE * 4) as usize],
+        };
+        hook.upload_slot_cover(0, &cover_v2);
+        let mut ui_out_v2 = StationUiEntry::default();
+        ui_fn(0x8F99_89F8, &mut ui_out_v2);
+        assert_eq!(ui_out_v2.field_08, custom_cover_ttdb_hash(0, 2).unwrap());
+        assert_ne!(ui_out_v2.field_08, ui_out_v1.field_08);
+
+        let img2 = resolve_ttdb_fn(
+            loader_buf.as_mut_ptr().cast(),
+            movie_buf.as_mut_ptr().cast(),
+            ui_out_v2.field_08,
+            &rect,
+        );
+        assert_eq!(img2 as usize, 0x0001_0000_0010_0108);
+        assert_eq!(CREATE_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(LAST_FIRST_PIXEL_R.load(Ordering::SeqCst), 0x55);
+        assert_eq!(RELEASE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            LAST_RELEASED_PTR.load(Ordering::SeqCst),
+            0x0001_0000_0010_0000
+        );
+    }
+
+    let hits = hook.override_hit_counts();
+    assert_eq!(hits.cover_upload_count, 2);
+    assert_eq!(hits.cover_resolve_hits, 3);
+
+    // Dropping the hook deferred-releases the remaining v2 texture cleanly!
+    drop(hook);
+    assert_eq!(RELEASE_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        LAST_RELEASED_PTR.load(Ordering::SeqCst),
+        0x0001_0000_0010_0100
+    );
+
     unsafe {
         VirtualFree(base as *mut core::ffi::c_void, 0, MEM_RELEASE);
     }
