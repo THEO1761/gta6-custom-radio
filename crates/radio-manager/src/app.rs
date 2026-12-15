@@ -1222,7 +1222,7 @@ impl RadioManagerApp {
                         });
                     });
                     ui.label(
-                        RichText::new("手柄组合键用 + 连接（如 DpadLeft+RB）；键盘多个快捷键用英文逗号分隔（如 Ctrl+], MediaNext）")
+                        RichText::new("手柄组合键用 + 连接（如 DpadLeft+B、DpadLeft+B+Y）；键盘多个快捷键用英文逗号分隔（如 Ctrl+], MediaNext）")
                             .size(12.0)
                             .color(TEXT_MUTED),
                     );
@@ -1254,18 +1254,18 @@ impl RadioManagerApp {
                             for (label, pad_field, key_buf) in &mut rows {
                                 ui.label(*label);
                                 if ui
-                                    .add(
-                                        egui::TextEdit::singleline(*pad_field)
-                                            .desired_width(210.0),
+                                    .add_sized(
+                                        [220.0, 24.0],
+                                        egui::TextEdit::singleline(*pad_field).desired_width(220.0),
                                     )
                                     .changed()
                                 {
                                     edited = true;
                                 }
                                 if ui
-                                    .add(
-                                        egui::TextEdit::singleline(*key_buf)
-                                            .desired_width(300.0),
+                                    .add_sized(
+                                        [320.0, 24.0],
+                                        egui::TextEdit::singleline(*key_buf).desired_width(320.0),
                                     )
                                     .changed()
                                 {
