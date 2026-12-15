@@ -11,8 +11,6 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::bindings::{pad_bits, InputBindings, RadioAction, BINDABLE_VKS};
 use crate::state_machine::ChordDetector;
@@ -106,9 +104,109 @@ impl XInputLoader {
     }
 }
 
+type GetForegroundWindowFn = unsafe extern "system" fn() -> *mut c_void;
+type GetWindowThreadProcessIdFn =
+    unsafe extern "system" fn(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+type GetAsyncKeyStateFn = unsafe extern "system" fn(v_key: i32) -> i16;
+
+/// Dynamically loads `user32.dll` at runtime so `proxy_libhttpclient.dll` has zero static
+/// `user32.dll` imports (preventing missing-import traps when manual-mapped as a title DLL).
+struct User32Loader {
+    module: HMODULE,
+    get_foreground_window: Option<GetForegroundWindowFn>,
+    get_window_thread_process_id: Option<GetWindowThreadProcessIdFn>,
+    get_async_key_state: Option<GetAsyncKeyStateFn>,
+}
+
+impl User32Loader {
+    fn load() -> Self {
+        let wide: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            return Self {
+                module: null_mut(),
+                get_foreground_window: None,
+                get_window_thread_process_id: None,
+                get_async_key_state: None,
+            };
+        }
+
+        let fg = unsafe { GetProcAddress(module, c"GetForegroundWindow".as_ptr().cast()) }.map(
+            |addr| unsafe {
+                std::mem::transmute::<*const c_void, GetForegroundWindowFn>(addr as *const c_void)
+            },
+        );
+        let pid = unsafe { GetProcAddress(module, c"GetWindowThreadProcessId".as_ptr().cast()) }
+            .map(|addr| unsafe {
+                std::mem::transmute::<*const c_void, GetWindowThreadProcessIdFn>(
+                    addr as *const c_void,
+                )
+            });
+        let key = unsafe { GetProcAddress(module, c"GetAsyncKeyState".as_ptr().cast()) }.map(
+            |addr| unsafe {
+                std::mem::transmute::<*const c_void, GetAsyncKeyStateFn>(addr as *const c_void)
+            },
+        );
+
+        Self {
+            module,
+            get_foreground_window: fg,
+            get_window_thread_process_id: pid,
+            get_async_key_state: key,
+        }
+    }
+
+    fn is_current_process_focused(&self) -> bool {
+        let (Some(get_fg), Some(get_pid)) = (
+            self.get_foreground_window,
+            self.get_window_thread_process_id,
+        ) else {
+            return false;
+        };
+        let hwnd = unsafe { get_fg() };
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        unsafe { get_pid(hwnd, &mut fg_pid) };
+        fg_pid != 0 && fg_pid == unsafe { GetCurrentProcessId() }
+    }
+
+    fn poll_pressed_vks(&self, tracked_vks: &[u16], out: &mut Vec<u16>) {
+        out.clear();
+        let Some(get_key) = self.get_async_key_state else {
+            return;
+        };
+        for &vk in tracked_vks {
+            if unsafe { get_key(i32::from(vk)) } < 0 {
+                out.push(vk);
+            }
+        }
+    }
+
+    fn is_key_down(&self, vk: i32) -> bool {
+        let Some(get_key) = self.get_async_key_state else {
+            return false;
+        };
+        unsafe { get_key(vk) < 0 }
+    }
+}
+
+impl Drop for User32Loader {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            unsafe {
+                FreeLibrary(self.module);
+            }
+            self.module = null_mut();
+        }
+    }
+}
+
 /// Reusable on-demand poller for live press-to-bind gamepad & keyboard capture in desktop UIs.
 pub struct LiveInputPoller {
     xinput: XInputLoader,
+    user32: User32Loader,
 }
 
 impl Default for LiveInputPoller {
@@ -121,6 +219,7 @@ impl LiveInputPoller {
     pub fn new() -> Self {
         Self {
             xinput: XInputLoader::load(),
+            user32: User32Loader::load(),
         }
     }
 
@@ -132,14 +231,14 @@ impl LiveInputPoller {
     /// Returns all currently pressed bindable Win32 virtual keys (excluding `Esc`).
     pub fn poll_keyboard_vks(&self) -> Vec<u16> {
         let mut out = Vec::new();
-        poll_pressed_vks(BINDABLE_VKS, &mut out);
+        self.user32.poll_pressed_vks(BINDABLE_VKS, &mut out);
         out
     }
 
     /// Returns `true` if `Esc` (`VK_ESCAPE`) is currently held (used to cancel capture).
     pub fn is_escape_pressed(&self) -> bool {
         const VK_ESCAPE: i32 = 0x1B;
-        unsafe { GetAsyncKeyState(VK_ESCAPE) < 0 }
+        self.user32.is_key_down(VK_ESCAPE)
     }
 }
 
@@ -150,25 +249,6 @@ impl Drop for XInputLoader {
                 FreeLibrary(self.module);
             }
             self.module = null_mut();
-        }
-    }
-}
-
-fn is_current_process_focused() -> bool {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.is_null() {
-        return false;
-    }
-    let mut fg_pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, &mut fg_pid) };
-    fg_pid != 0 && fg_pid == unsafe { GetCurrentProcessId() }
-}
-
-fn poll_pressed_vks(tracked_vks: &[u16], out: &mut Vec<u16>) {
-    out.clear();
-    for &vk in tracked_vks {
-        if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
-            out.push(vk);
         }
     }
 }
@@ -212,6 +292,7 @@ impl InputRunner {
             .name("input-mapper".to_owned())
             .spawn(move || {
                 let xinput = XInputLoader::load();
+                let user32 = User32Loader::load();
                 let mut detector = ChordDetector::new(bindings);
                 let mut pressed_vks = Vec::with_capacity(tracked_vks.len());
                 let start = Instant::now();
@@ -220,9 +301,9 @@ impl InputRunner {
                     let pad_mask = xinput.poll_pad_mask();
                     let focused = match focus_policy {
                         FocusPolicy::AlwaysFocused => true,
-                        FocusPolicy::CurrentProcess => is_current_process_focused(),
+                        FocusPolicy::CurrentProcess => user32.is_current_process_focused(),
                     };
-                    poll_pressed_vks(&tracked_vks, &mut pressed_vks);
+                    user32.poll_pressed_vks(&tracked_vks, &mut pressed_vks);
                     let now_ms = start.elapsed().as_millis() as u64;
 
                     if let Some(action) = detector.poll(pad_mask, &pressed_vks, focused, now_ms) {

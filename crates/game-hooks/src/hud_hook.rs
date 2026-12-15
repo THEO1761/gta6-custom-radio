@@ -5,7 +5,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void, CStr};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -2402,7 +2402,7 @@ fn dominant_shared_u32(values: impl Iterator<Item = u32>, total: usize) -> u32 {
     if total < 2 {
         return 0;
     }
-    let mut counts: HashMap<u32, usize> = HashMap::new();
+    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
     for val in values {
         if val != 0 && val != STATION_UI_NOT_FOUND_SENTINEL {
             *counts.entry(val).or_insert(0) += 1;

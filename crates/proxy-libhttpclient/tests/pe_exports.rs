@@ -104,6 +104,29 @@ fn test_dll_exports_match_stock_129_ordinals() {
     actual.sort_by_key(|(ord, _)| *ord);
 
     assert_eq!(actual, expected);
+
+    // Ensure the static PE import directory never pulls in host-only DLLs that are
+    // unimplemented in Xbox title manual-mappers (`user32.dll`, `bcryptprimitives.dll`).
+    if let Some(import_table) = pe.import_table().expect("failed to read import table") {
+        let mut descs = import_table
+            .descriptors()
+            .expect("failed to iterate import descriptors");
+        let mut imported_dlls = Vec::new();
+        while let Some(desc) = descs.next().expect("failed to decode import descriptor") {
+            let dll_name = import_table
+                .name(desc.name.get(object::LittleEndian))
+                .expect("failed to read import dll name");
+            imported_dlls.push(String::from_utf8_lossy(dll_name).to_ascii_lowercase());
+        }
+        assert!(
+            !imported_dlls.iter().any(|d| d == "bcryptprimitives.dll"),
+            "bcryptprimitives.dll must be delay-loaded, never statically imported: {imported_dlls:?}"
+        );
+        assert!(
+            !imported_dlls.iter().any(|d| d == "user32.dll"),
+            "user32.dll must be dynamically loaded, never statically imported: {imported_dlls:?}"
+        );
+    }
 }
 
 #[test]

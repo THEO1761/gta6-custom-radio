@@ -48,14 +48,14 @@ flowchart TB
 ```
 +-----------------------------------------------------------------------+
 |  All-in-One Desktop Manager & Installer/Uninstaller                   |
-|  - gta6-radio-manager.exe (3.95 MB, egui/eframe Vice Studio Dark)     |
+|  - gta6-radio-manager.exe (3.99 MB, egui/eframe Vice Studio Dark)     |
 |  - SHA-256 verified install/uninstall + portable %APPDATA% prefs      |
 |  - custom_radio.toml (UTF-8, BOM-safe, ~1s mtime hot-reload)          |
 +-----------------------------------+-----------------------------------+
                                     |
                                     v
 +-----------------------------------------------------------------------+
-|  crates/proxy-libhttpclient (cdylib: 2.99 MB / 3,133,952 bytes)       |
+|  crates/proxy-libhttpclient (cdylib: 3.00 MB / 3,142,144 bytes)       |
 |  - Proxy Mode: libHttpClient.GDK.dll (129 exports -> .orig.dll)       |
 |  - Mods Mode:  gta6_custom_radio.dll (Launcher mods\ plugin)          |
 |  - Spawns runtime worker outside Windows loader lock                  |
@@ -80,7 +80,7 @@ flowchart TB
 
 | Crate | Type | Responsibility | Offline Test Suite |
 | :--- | :--- | :--- | :--- |
-| **`crates/proxy-libhttpclient`** | `cdylib` + `rlib` | Dual-mode entry (`libHttpClient.GDK.dll` 129-export forwarder & `gta6_custom_radio.dll` plugin), config path resolution, structured logger (`CustomRadio\custom_radio.log`), end-to-end runtime controller | 12 tests (`9` unit + `3` PE export tests) |
+| **`crates/proxy-libhttpclient`** | `cdylib` + `rlib` | Dual-mode entry (`libHttpClient.GDK.dll` 129-export forwarder & `gta6_custom_radio.dll` plugin), delay-loaded PRNG fallback & process singleton guard, config resolution, structured logger (`CustomRadio\custom_radio.log`), runtime controller | 13 tests (`10` unit + `3` PE export/import tests) |
 | **`crates/radio-core`** | `rlib` | TOML config + 1s `ConfigWatcher`, `StationState` & `BankManager` (`K=2` slot banks), `symphonia` + `opus-decoder` + `HermiteResampler` + `rtrb` audio pipeline, `lofty` metadata, `256×256` RGBA cover processor | 27 tests (`1` unit + `9` audio + `9` config + `1` cover + `7` playlist) |
 | **`crates/input-mapper`** | `rlib` + `input_tester` | Gamepad (`XInput`/`GameInput`) & keyboard/media-key polling, live press-to-bind capture helpers, longest-chord-first matching, `150 ms` debounce, window-focus gating, `LB+Dpad*` suppression signaling | 9 integration tests |
 | **`crates/game-hooks`** | `rlib` | `VirtualQuery`-safe PE64 `.text` signature scanner, dynamic custom slot activation, lock-free `audMixerSubmix` PCM injection, native HUD text + `$font7` typography + Scaleform TTDB cover bridge, stock 20-station track skip | 33 tests (`5` audio + `14` HUD/TTDB + `7` sigscan + `7` stock skip) |
@@ -167,7 +167,7 @@ When the player is tuned to a stock station (`active_slot.is_none()`), `StockSki
 
 | Resource / Invariant | Budget / Rule | Measured / Enforced Implementation |
 | :--- | :--- | :--- |
-| **Proxy / Mod DLL Size** | `< 4 MB` | **`3,133,952` bytes (`2.99 MB`)** via `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"` |
+| **Proxy / Mod DLL Size** | `< 4 MB` | **`3,142,144` bytes (`3.00 MB`)** via `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"` |
 | **System RAM Footprint** | `< 30 MB` | Ring buffers `~288 KB × 2 = ~576 KB`; HUD ring `32 × 256 B × 4 × 2 ≈ 64 KB`; single active decoder per slot |
 | **Cover Texture Cache** | `< 8 MB` | `256×256×4 = 256 KB` per slot (`512 KB` for 2 slots); hard reject above `2 MB` per slot |
 | **Gameplay CPU Load** | `< 0.5%` | Lock-free `rtrb` reads on audio thread; idle condvar sleep when paused; `50 ms` input poll; `1 s` mtime stat |

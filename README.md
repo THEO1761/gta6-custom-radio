@@ -36,7 +36,7 @@ Stream your own local music stations directly through GTA VI's native vehicle/on
   - **2 Talk Stations (*WKTT*, *The Wipe*)**: Automatically excluded from skipping so talk shows are never disrupted.
 - **Live ~1s Hot-Reload & Lean Resource Footprint**:
   - Edits to `custom_radio.toml` (UTF-8, BOM-safe) hot-reload automatically within ~1 second while the game is running.
-  - Mod / Proxy DLL: **`2.99 MB`** (`3,133,952` bytes, `< 4 MB` budget)
+  - Mod / Proxy DLL: **`3.00 MB`** (`3,142,144` bytes, `< 4 MB` budget)
   - System RAM: `< 30 MB` | Cover Texture Cache: `< 8 MB` (`512 KB` typical) | Gameplay CPU: `< 0.5%`
 
 ---
@@ -141,7 +141,7 @@ Full remapping reference, token aliases, and `LB+Dpad*` notes: [`docs/controls.m
 **Prerequisites**: Windows 10/11 x64, [Rust stable](https://rustup.rs/) (`x86_64-pc-windows-msvc`), and Visual Studio Build Tools (MSVC linker & Windows SDK).
 
 ```powershell
-# 1. Verify formatting, lints, and full offline test suite (100 tests)
+# 1. Verify formatting, lints, and full offline test suite (101 tests)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -155,8 +155,8 @@ cargo build --release --workspace
 ```
 
 Release outputs:
-- `target\release\proxy_libhttpclient.dll` — `3,133,952` bytes (`2.99 MB`, renameable to `gta6_custom_radio.dll` or `libHttpClient.GDK.dll`)
-- `target\release\gta6-radio-manager.exe` — `4,144,640` bytes (`3.95 MB`, all-in-one GUI installer, uninstaller & station manager)
+- `target\release\proxy_libhttpclient.dll` — `3,142,144` bytes (`3.00 MB`, renameable to `gta6_custom_radio.dll` or `libHttpClient.GDK.dll`)
+- `target\release\gta6-radio-manager.exe` — `4,179,968` bytes (`3.99 MB`, all-in-one GUI installer, uninstaller & station manager)
 
 ---
 

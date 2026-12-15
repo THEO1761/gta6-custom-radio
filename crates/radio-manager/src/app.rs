@@ -2793,6 +2793,52 @@ impl RadioManagerApp {
                     ui.add_space(12.0);
                 }
 
+                // Warn if both NativeModsFolder and GameRootProxy are installed simultaneously.
+                let installed_mods_target = self.detected_targets.iter().find(|t| {
+                    t.mode == DeployMode::NativeModsFolder
+                        && t.path.join("gta6_custom_radio.dll").is_file()
+                });
+                let installed_proxy_target = self.detected_targets.iter().find(|t| {
+                    t.mode == DeployMode::GameRootProxy
+                        && t.path.join("libHttpClient.GDK.orig.dll").is_file()
+                });
+                if installed_mods_target.is_some() && installed_proxy_target.is_some() {
+                    let proxy_path_opt = installed_proxy_target.map(|t| t.path.clone());
+                    let mut jump_to_proxy = false;
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(44, 30, 16))
+                        .stroke(Stroke::new(1.25_f32, ACCENT_AMBER.linear_multiply(0.8)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(14.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                render_pill_badge(
+                                    ui,
+                                    "⚠ 检测到双模式同时安装",
+                                    ACCENT_AMBER.linear_multiply(0.24),
+                                    ACCENT_AMBER,
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "启动器 mods 目录与游戏根目录同时存在 Mod DLL。建议只保留启动器 mods 模式，并还原游戏根目录原版 DLL。",
+                                    )
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                                );
+                                if ui.button("切换到游戏根目录去卸载").clicked() {
+                                    jump_to_proxy = true;
+                                }
+                            });
+                        });
+                    if jump_to_proxy {
+                        if let Some(p) = proxy_path_opt {
+                            self.apply_selected_target_dir(p, Some(DeployMode::GameRootProxy));
+                        }
+                    }
+                    ui.add_space(12.0);
+                }
+
                 // Card 1: Deployment mode cards (2-column vertical cards — never overflows horizontally)
                 card_frame().show(ui, |ui| {
                     ui.label(

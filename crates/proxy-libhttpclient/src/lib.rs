@@ -3,20 +3,23 @@
 pub mod logger;
 pub mod runtime;
 
-use std::ffi::OsString;
+use std::ffi::{c_char, c_void, CStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Once;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HMODULE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetProcAddress, LoadLibraryW,
 };
+use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
-use windows_sys::Win32::System::Threading::CreateThread;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, CreateThread, GetCurrentProcessId, GetCurrentThreadId,
+};
 
 use logger::{init_logger, log_line, LogLevel};
 
@@ -30,8 +33,178 @@ const _: () = assert!(core::mem::size_of::<[AtomicUsize; EXPORT_COUNT]>() == EXP
 static ORIG_PROCS: [AtomicUsize; EXPORT_COUNT] = [const { AtomicUsize::new(0) }; EXPORT_COUNT];
 
 static SELF_HMODULE: AtomicUsize = AtomicUsize::new(0);
+static SINGLETON_MUTEX_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static PRNG_STATE: AtomicU64 = AtomicU64::new(0);
 static BOOTSTRAP_ONCE: Once = Once::new();
 static PROBE_ONCE: Once = Once::new();
+
+// ---------------------------------------------------------------------------
+// MSVC delay-load hooks for `bcryptprimitives.dll!ProcessPrng`
+// ---------------------------------------------------------------------------
+// When `proxy_libhttpclient.dll` is manual-mapped as an Xbox Title DLL
+// (`libHttpClient.GDK.dll`) by loaders such as Vodka/LarpCity, `bcryptprimitives.dll`
+// is outside the title host policy. Delay-loading it removes `bcryptprimitives.dll`
+// from `IMAGE_DIRECTORY_ENTRY_IMPORT` completely and transparently falls back to a
+// lock-free SplitMix64 PRNG (used solely for Rust `HashMap` seed initialization).
+
+const DLI_NOTE_PRE_GET_PROC_ADDRESS: u32 = 2;
+const DLI_FAIL_LOAD_LIB: u32 = 3;
+const DLI_FAIL_GET_PROC: u32 = 4;
+
+#[repr(C)]
+struct DelayLoadProc {
+    f_import_by_name: i32,
+    name_or_ordinal: usize,
+}
+
+#[repr(C)]
+struct DelayLoadInfo {
+    cb: u32,
+    pidd: *const c_void,
+    ppfn: *mut *const c_void,
+    sz_dll: *const c_char,
+    dlp: DelayLoadProc,
+    hmod_cur: HMODULE,
+    pfn_cur: *const c_void,
+    dw_last_error: u32,
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))]
+core::arch::global_asm!(
+    ".section .data,\"dw\"",
+    ".globl __pfnDliNotifyHook2",
+    ".p2align 3",
+    "__pfnDliNotifyHook2:",
+    "    .quad {notify_hook}",
+    ".globl __pfnDliFailureHook2",
+    ".p2align 3",
+    "__pfnDliFailureHook2:",
+    "    .quad {failure_hook}",
+    notify_hook = sym delay_load_notify_hook,
+    failure_hook = sym delay_load_failure_hook,
+);
+
+unsafe fn is_bcryptprimitives_dll(sz_dll: *const c_char) -> bool {
+    if sz_dll.is_null() {
+        return false;
+    }
+    CStr::from_ptr(sz_dll)
+        .to_str()
+        .is_ok_and(|name| name.eq_ignore_ascii_case("bcryptprimitives.dll"))
+}
+
+/// Lock-free SplitMix64 fallback for `bcryptprimitives.dll!ProcessPrng` when running
+/// inside a title DLL sandbox where `bcryptprimitives.dll` cannot be loaded.
+///
+/// # Safety
+/// Caller must provide a valid writable buffer `pb_data` of length `cb_data` (or `cb_data == 0`).
+pub unsafe extern "system" fn fallback_process_prng(pb_data: *mut u8, cb_data: usize) -> i32 {
+    if pb_data.is_null() || cb_data == 0 {
+        return 1;
+    }
+
+    let mut qpc = 0i64;
+    QueryPerformanceCounter(&mut qpc);
+    let mix = (qpc as u64)
+        ^ ((GetCurrentProcessId() as u64) << 32)
+        ^ (GetCurrentThreadId() as u64)
+        ^ 0x9E37_79B9_7F4A_7C15;
+
+    let mut state = PRNG_STATE
+        .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        .wrapping_add(mix);
+
+    let out = core::slice::from_raw_parts_mut(pb_data, cb_data);
+    let mut idx = 0usize;
+    while idx < out.len() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let bytes = z.to_le_bytes();
+        let take = (out.len() - idx).min(8);
+        out[idx..idx + take].copy_from_slice(&bytes[..take]);
+        idx += take;
+    }
+    1
+}
+
+unsafe extern "system" fn delay_load_notify_hook(
+    dli_notify: u32,
+    pdli: *mut c_void,
+) -> *const c_void {
+    if pdli.is_null() {
+        return core::ptr::null();
+    }
+    if dli_notify == DLI_NOTE_PRE_GET_PROC_ADDRESS {
+        let info = &*(pdli as *const DelayLoadInfo);
+        let self_hmod = SELF_HMODULE.load(Ordering::Acquire) as HMODULE;
+        if !self_hmod.is_null()
+            && info.hmod_cur == self_hmod
+            && is_bcryptprimitives_dll(info.sz_dll)
+        {
+            return fallback_process_prng as *const c_void;
+        }
+    }
+    core::ptr::null()
+}
+
+unsafe extern "system" fn delay_load_failure_hook(
+    dli_notify: u32,
+    pdli: *mut c_void,
+) -> *const c_void {
+    if pdli.is_null() {
+        return core::ptr::null();
+    }
+    let info = &*(pdli as *const DelayLoadInfo);
+    if !is_bcryptprimitives_dll(info.sz_dll) {
+        return core::ptr::null();
+    }
+    match dli_notify {
+        DLI_FAIL_LOAD_LIB => {
+            let self_hmod = SELF_HMODULE.load(Ordering::Acquire);
+            if self_hmod != 0 {
+                self_hmod as *const c_void
+            } else {
+                core::ptr::dangling::<c_void>()
+            }
+        }
+        DLI_FAIL_GET_PROC => fallback_process_prng as *const c_void,
+        _ => core::ptr::null(),
+    }
+}
+
+/// Claims a process-scoped Win32 named mutex so that if both `mods\gta6_custom_radio.dll`
+/// and `<GameRoot>\libHttpClient.GDK.dll` are present in the same process, only the first
+/// instance activates hooks and audio while the second stays in clean passthrough mode.
+fn claim_process_radio_singleton() -> bool {
+    let pid = unsafe { GetCurrentProcessId() };
+    let name = format!("Local\\GTA6CustomRadio_Runtime_{pid}");
+    match claim_named_mutex(&name) {
+        Some(handle) => {
+            SINGLETON_MUTEX_HANDLE.store(handle as usize, Ordering::Release);
+            true
+        }
+        None => false,
+    }
+}
+
+fn claim_named_mutex(name: &str) -> Option<*mut c_void> {
+    let wide: Vec<u16> = name.encode_utf16().chain(core::iter::once(0)).collect();
+    let handle = unsafe { CreateMutexW(core::ptr::null(), 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(handle)
+}
 
 /// Returns `true` iff `path`'s file name matches `libHttpClient.GDK.dll` ASCII case-insensitively.
 pub fn is_proxy_filename(path: &Path) -> bool {
@@ -271,6 +444,13 @@ fn bootstrap() {
 
 fn spawn_game_probe_once(config_path: PathBuf) {
     PROBE_ONCE.call_once(|| {
+        if !claim_process_radio_singleton() {
+            log_line(
+                LogLevel::Warn,
+                "another GTA VI Custom Radio DLL instance is already active in this process; keeping this instance in transparent passthrough mode",
+            );
+            return;
+        }
         if let Err(err) = std::thread::Builder::new()
             .name("gta6-radio-runtime".to_owned())
             .spawn(move || runtime::run_mod_runtime(config_path))
@@ -661,5 +841,40 @@ mod tests {
         assert!(line.contains("ondemand=true"));
         assert!(line.contains("protect=0x4"));
         assert!(line.contains("hex64=001122"));
+    }
+
+    #[test]
+    fn test_fallback_process_prng_and_named_singleton_mutex() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        assert_eq!(unsafe { fallback_process_prng(a.as_mut_ptr(), a.len()) }, 1);
+        assert_eq!(unsafe { fallback_process_prng(b.as_mut_ptr(), b.len()) }, 1);
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
+        assert_eq!(
+            unsafe { fallback_process_prng(core::ptr::null_mut(), 0) },
+            1
+        );
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(
+            "Local\\GTA6CustomRadio_TestMutex_{}_{nanos}",
+            std::process::id()
+        );
+        let first = claim_named_mutex(&name).expect("first claim must succeed");
+        assert!(
+            claim_named_mutex(&name).is_none(),
+            "second claim while held must fail cleanly"
+        );
+        unsafe {
+            CloseHandle(first);
+        }
+        let third = claim_named_mutex(&name).expect("claim after close must succeed");
+        unsafe {
+            CloseHandle(third);
+        }
     }
 }

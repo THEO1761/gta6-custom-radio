@@ -36,7 +36,7 @@
   - **2 个官方脱口秀电台（*WKTT*、*The Wipe*）**：自动排除切歌，避免打断脱口秀节目。
 - **~1 秒配置热重载 & 极致轻量化资源预算**：
   - 游戏运行中保存 `custom_radio.toml`（UTF-8，兼容 BOM）约 1 秒内自动热重载生效。
-  - Mod / 代理 DLL 体积：**`2.99 MB`**（`3,133,952` 字节，低于 `< 4 MB` 预算）
+  - Mod / 代理 DLL 体积：**`3.00 MB`**（`3,142,144` 字节，低于 `< 4 MB` 预算）
   - 系统内存：`< 30 MB` | 封面纹理缓存：`< 8 MB`（常规 `512 KB`）| 游戏 CPU 开销：`< 0.5%`
 
 ---
@@ -141,7 +141,7 @@ enabled = true
 **环境要求**：Windows 10/11 x64、[Rust stable](https://rustup.rs/)（`x86_64-pc-windows-msvc`）以及 Visual Studio Build Tools（MSVC 链接器与 Windows SDK）。
 
 ```powershell
-# 1. 检查格式、静态 Lint 与离线测试套件（共 100 项测试）
+# 1. 检查格式、静态 Lint 与离线测试套件（共 101 项测试）
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -155,8 +155,8 @@ cargo build --release --workspace
 ```
 
 编译产物：
-- `target\release\proxy_libhttpclient.dll` — `3,133,952` 字节（`2.99 MB`，可重命名为 `gta6_custom_radio.dll` 或 `libHttpClient.GDK.dll`）
-- `target\release\gta6-radio-manager.exe` — `4,144,640` 字节（`3.95 MB`，一体化安装/卸载与电台桌面客户端）
+- `target\release\proxy_libhttpclient.dll` — `3,142,144` 字节（`3.00 MB`，可重命名为 `gta6_custom_radio.dll` 或 `libHttpClient.GDK.dll`）
+- `target\release\gta6-radio-manager.exe` — `4,179,968` 字节（`3.99 MB`，一体化安装/卸载与电台桌面客户端）
 
 ---
 

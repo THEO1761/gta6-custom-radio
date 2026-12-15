@@ -51,6 +51,8 @@ fn main() {
     {
         println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def_path.display());
         println!("cargo:rustc-cdylib-link-arg=/IGNORE:4070");
+        println!("cargo:rustc-cdylib-link-arg=/DELAYLOAD:bcryptprimitives.dll");
+        println!("cargo:rustc-cdylib-link-arg=delayimp.lib");
     }
 
     let mut thunks = String::new();
