@@ -1,5 +1,11 @@
 # GTA VI Custom Radio（GTA 6 自定义电台）
 
+## 交流群
+
+欢迎加入 **QQ群：1125453889**，交流使用体验和反馈问题。可直接搜索群号，或扫码加群。
+
+<img src="docs/qq-group.jpg" alt="QQ群 1125453889 加群二维码" width="260">
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#从源码构建)
 [![Language](https://img.shields.io/badge/Rust-2021-orange.svg)](Cargo.toml)
@@ -10,12 +16,6 @@
 基于 Rust 编写的 **100% 净室（Clean-Room）、开源、MIT 协议** 的 **GTA VI（`game_scarlett_master.exe`, v1.0.2.1）** 原生自定义电台与全电台切歌 Mod。
 
 将你的本地音乐歌单直接注入 GTA VI 原生车载/步行音频管线，支持 **原生电台栏歌名/歌手/封面显示**、**实时歌单分组（Bank）切换**，以及覆盖 **自定义电台 + 全部 20 个官方音乐电台** 的丝滑切歌——**零额外覆盖层 UI**、**零修改 `audio.rpf`**、**零 DX12 `Present` 钩子**。
-
-## 交流群
-
-欢迎加入 **QQ群：1125453889**，交流使用体验和反馈问题。可直接搜索群号，或扫码加群。
-
-<img src="docs/qq-group.jpg" alt="QQ群 1125453889 加群二维码" width="260">
 
 ---
 

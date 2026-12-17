@@ -1,5 +1,11 @@
 # GTA VI Custom Radio
 
+## Community
+
+Join the QQ group **1125453889** for discussion and feedback. Search for the group number or scan the QR code below.
+
+<img src="docs/qq-group.jpg" alt="QQ group 1125453889 QR code" width="260">
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#build-from-source)
 [![Language](https://img.shields.io/badge/Rust-2021-orange.svg)](Cargo.toml)
@@ -10,12 +16,6 @@
 A **100% clean-room, open-source, MIT-licensed** native custom radio and universal track-skipping mod for **GTA VI (`game_scarlett_master.exe`, v1.0.2.1)** written in Rust.
 
 Stream your own local music stations directly through GTA VI's native vehicle/on-foot audio mixer with **native HUD station/song/artist metadata**, **native Scaleform custom cover artwork**, **live playlist bank switching**, and **universal track skipping** across both custom stations and all **20 stock music stations**—with **zero extra overlays**, **zero `audio.rpf` edits**, and **zero DX12 `Present` hooks**.
-
-## Community
-
-Join the QQ group **1125453889** for discussion and feedback. Search for the group number or scan the QR code below.
-
-<img src="docs/qq-group.jpg" alt="QQ group 1125453889 QR code" width="260">
 
 ---
 
